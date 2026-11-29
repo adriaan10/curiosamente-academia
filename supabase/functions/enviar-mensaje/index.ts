@@ -15,6 +15,7 @@
 const API = 'https://graph.facebook.com/v21.0';
 
 type Peticion = {
+  accion?: 'plantillas';
   tipo?: string;
   telefono?: string;
   variables?: string[];
@@ -82,6 +83,61 @@ async function subirPdf(token: string, phoneId: string, pdfBase64: string, nombr
   return datos.id as string;
 }
 
+async function consultarPlantillas() {
+  const token = Deno.env.get('WHATSAPP_TOKEN');
+  if (!token) return respuesta({ ok: false, error: 'WhatsApp no está configurado en el servidor' }, 503);
+  const leer = async (ruta: string) => {
+    const r = await fetch(`${API}/${ruta}`, { headers: { Authorization: `Bearer ${token}` } });
+    return { ok: r.ok, datos: await r.json() };
+  };
+  // La cuenta de WhatsApp Business sale de los permisos del propio token.
+  const info = await leer(`debug_token?input_token=${encodeURIComponent(token)}`);
+  if (!info.ok) return respuesta({ ok: false, error: info.datos?.error?.message || 'Meta no deja consultar el token' }, 400);
+  const permisos: { scope: string; target_ids?: string[] }[] = info.datos?.data?.granular_scopes || [];
+  let cuentas = [...new Set(permisos.filter((s) => s.scope.startsWith('whatsapp_business')).flatMap((s) => s.target_ids || []))];
+  // Con tokens de "usuario del sistema" Meta no siempre las indica ahí: se
+  // pregunta al propio número de envío a qué cuenta pertenece (health_status),
+  // y si no, las cuentas asignadas al token o las de sus negocios.
+  const intentos: string[] = [];
+  const phoneId = Deno.env.get('WHATSAPP_PHONE_ID');
+  if (!cuentas.length && phoneId) {
+    const salud = await leer(`${phoneId}?fields=health_status`);
+    if (salud.ok) {
+      cuentas = (salud.datos?.health_status?.entities || [])
+        .filter((x: { entity_type?: string }) => x.entity_type === 'WABA').map((x: { id: string }) => x.id);
+    } else intentos.push(salud.datos?.error?.message || 'el número no lo dice');
+  }
+  if (!cuentas.length) {
+    const yo = await leer('me?fields=id');
+    if (yo.ok) {
+      const asignadas = await leer(`${yo.datos.id}/assigned_whatsapp_business_accounts?fields=id`);
+      if (asignadas.ok) cuentas = (asignadas.datos?.data || []).map((c: { id: string }) => c.id);
+      else intentos.push(asignadas.datos?.error?.message || 'sin cuentas asignadas');
+    }
+  }
+  if (!cuentas.length) {
+    const negocios = await leer('me/businesses?fields=owned_whatsapp_business_accounts{id}');
+    if (negocios.ok) {
+      cuentas = (negocios.datos?.data || []).flatMap((n: { owned_whatsapp_business_accounts?: { data?: { id: string }[] } }) =>
+        (n.owned_whatsapp_business_accounts?.data || []).map((c) => c.id));
+    } else intentos.push(negocios.datos?.error?.message || 'sin negocios');
+  }
+  if (!cuentas.length) {
+    return respuesta({
+      ok: false, error: 'El token no dice a qué cuenta de WhatsApp Business pertenece',
+      permisos: info.datos?.data?.scopes || [], intentos
+    }, 400);
+  }
+
+  const plantillas: unknown[] = [];
+  for (const cuenta of cuentas) {
+    const r = await leer(`${cuenta}/message_templates?fields=name,status,category,language,components&limit=100`);
+    if (!r.ok) return respuesta({ ok: false, error: r.datos?.error?.message || 'Meta no deja leer las plantillas' }, 400);
+    plantillas.push(...(r.datos?.data || []));
+  }
+  return respuesta({ ok: true, plantillas });
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cabeceras });
 
@@ -94,6 +150,12 @@ Deno.serve(async (req) => {
   } catch {
     return respuesta({ ok: false, error: 'Petición mal formada' }, 400);
   }
+  // Modo consulta (solo lectura, no envía nada): las plantillas tal como están
+  // en Meta — nombre, estado de aprobación, idioma y texto. Sirve para
+  // comprobar qué dice cada una antes de usarla o activarla. El token no sale
+  // nunca de aquí.
+  if (p.accion === 'plantillas') return await consultarPlantillas();
+
   if (!p.tipo) return respuesta({ ok: false, error: 'Falta el tipo de mensaje' }, 400);
 
   // La plantilla: nombre en Meta, idioma, si lleva PDF, cuántos datos y si está activa.

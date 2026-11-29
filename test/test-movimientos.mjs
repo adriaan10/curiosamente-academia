@@ -77,6 +77,19 @@ const datos = {
     { origen: 'manual', tipo: 'gasto', categoria: 'Material', descripcion: 'Folios', importe: 12.5, creado_por: JUDITH, created_at: ts('2026-11-19', 18) },
     { origen: 'automatico', tipo: 'ingreso', categoria: 'Mensualidad', importe: 65, creado_por: null, created_at: ts('2026-11-19', 10, 30) }
   ],
+  tallerRecibos: [
+    { referencia: 1, alumno_nombre: 'Niña de Taller', concepto: 'Taller Navidad diciembre (1 semana)', importe: 45, estado: 'pagado', cuenta: 'efectivo',
+      creado_por: JUDITH, created_at: ts('2026-11-20', 9), recibo_generado_por: JUDITH, recibo_generado_en: ts('2026-11-20', 9, 30), cobrado_por: JUDITH, fecha_pago: ts('2026-11-20', 10) },
+    { referencia: null, alumno_nombre: 'Niño sin recibo', concepto: 'Taller Lego diciembre (1 semana)', importe: 30, estado: 'pendiente', creado_por: LUIS, created_at: ts('2026-11-20', 11) },
+    { id: 'tr3', referencia: 2, alumno_nombre: 'Niña a Plazos', concepto: 'Taller Lego diciembre (1 semana)', importe: 60, estado: 'pagado', cobro_rapido: false, cuenta: 'banco',
+      cobrado_por: LUIS, fecha_pago: ts('2026-11-20', 12) },
+    { id: 'tr4', referencia: 3, alumno_nombre: 'Niño Rápido', concepto: 'Taller Lego diciembre (1 semana)', importe: 35, estado: 'pagado', cobro_rapido: true, cuenta: 'efectivo',
+      cobrado_por: JUDITH, fecha_pago: ts('2026-11-20', 13) }
+  ],
+  tallerPagos: [
+    { taller_recibo_id: 'tr3', importe: 25, cuenta: 'efectivo', creado_por: LUIS, created_at: ts('2026-11-18', 17) },
+    { taller_recibo_id: 'tr3', importe: 35, cuenta: 'banco', creado_por: LUIS, created_at: ts('2026-11-20', 12) }
+  ],
   actividad: [
     { profesor_id: LUIS, tipo: 'baja_alumno', alumno_id: 'a2', detalle: 'Luis Ruiz', fecha: ts('2026-11-19', 19) },
     { profesor_id: JUDITH, tipo: 'mensaje', alumno_id: null, detalle: 'Felicitación de Navidad · 40 enviados', fecha: ts('2026-11-19', 19, 2) },
@@ -126,6 +139,17 @@ esperar(todos.some(x => x.tipo === 'ingreso'), false, 'los ingresos automáticos
 esperar(de(LUIS, 'baja_alumno').length, 1, 'baja de alumno sale del registro de actividad');
 esperar(de(JUDITH, 'mensaje')[0].cat, 'mensajes', 'un envío de mensajes cuenta en su propia categoría');
 esperar(todos.some(x => x.tipo === 'inventado'), false, 'un tipo desconocido se ignora sin romper nada');
+
+// ---- talleres ----
+esperar(de(JUDITH, 'taller_alta').length, 1, 'apuntar a un taller queda como movimiento');
+esperar(de(JUDITH, 'taller_recibo')[0].detalle, 'T-00001 · Taller Navidad diciembre (1 semana)', 'generar el recibo es otro movimiento, con su número');
+esperar([de(LUIS, 'taller_alta')[0].detalle, de(LUIS, 'taller_recibo').length], ['Taller Lego diciembre (1 semana)', 0], 'apuntado sin recibo: sin número y sin movimiento de recibo');
+esperar(de(JUDITH, 'taller_cobro')[0].detalle, 'T-00001 · Taller Navidad diciembre (1 semana) · efectivo', 'cobro de taller con su detalle');
+esperar(de(JUDITH, 'taller_cobro')[0].cat, 'cobros', 'y cuenta como dinero cobrado');
+esperar(de(JUDITH, 'taller_justificante').length, 0, 'sin justificante no hay movimiento de justificante');
+esperar(de(LUIS, 'taller_pago_parcial').map(x => x.importe), [25], 'taller a plazos: sale el pago anterior y el que cierra el cobro no se duplica');
+esperar(de(LUIS, 'taller_cobro').map(x => x.importe), [35], 'y el cobro cuenta solo lo que faltaba');
+esperar(de(JUDITH, 'taller_cobro_rapido').map(x => [x.importe, x.cat]), [[35, 'cobros']], 'el cobro rápido de taller se distingue');
 
 // ---- filtros, días y resúmenes ----
 const hoyEv = filtrarEventos(todos, { desde: '2026-11-19', hasta: '2026-11-19', profs: new Set([ANA]) });

@@ -30,6 +30,13 @@ export const TIPOS = {
   recibo_corregido:   { cat: 'recibos',  icono: '✏️', titulo: 'Recibo corregido' },
   recibo_pendiente:   { cat: 'recibos',  icono: '↩️', titulo: 'Recibo vuelto a pendiente' },
   recibo_eliminado:   { cat: 'recibos',  icono: '🗑️', titulo: 'Recibo eliminado' },
+  taller_alta:        { cat: 'alumnos',  icono: '🎨', titulo: 'Apuntado a taller' },
+  taller_cobro:       { cat: 'cobros',   icono: '🎨', titulo: 'Cobro de taller' },
+  taller_cobro_rapido: { cat: 'cobros',  icono: '⚡', titulo: 'Cobro rápido de taller' },
+  taller_pago_parcial: { cat: 'cobros',  icono: '💵', titulo: 'Pago parcial de taller' },
+  taller_recibo:      { cat: 'recibos',  icono: '🧾', titulo: 'Recibo de taller generado' },
+  taller_enviado:     { cat: 'recibos',  icono: '📨', titulo: 'Recibo de taller enviado' },
+  taller_justificante: { cat: 'recibos', icono: '📤', titulo: 'Justificante de taller' },
   alta:               { cat: 'alumnos',  icono: '✨', titulo: 'Alta de alumno' },
   baja_alumno:        { cat: 'alumnos',  icono: '🚪', titulo: 'Baja de alumno' },
   baja_asignatura:    { cat: 'alumnos',  icono: '🚪', titulo: 'Baja de asignatura' },
@@ -210,6 +217,42 @@ export function construirEventos(d, h = {}) {
     });
   }
 
+  const pagosDeTaller = new Map();
+  for (const p of d.tallerPagos || []) {
+    if (!pagosDeTaller.has(p.taller_recibo_id)) pagosDeTaller.set(p.taller_recibo_id, []);
+    pagosDeTaller.get(p.taller_recibo_id).push(p);
+  }
+  for (const r of d.tallerRecibos || []) {
+    const alumno = r.alumno_nombre || nombreAlumno(r.alumno_id);
+    const numero = r.referencia != null ? `T-${String(r.referencia).padStart(5, '0')}` : '';
+    const detalle = [numero, r.concepto].filter(Boolean).join(' · ');
+    add('taller_alta', r.creado_por, r.created_at, { alumno, detalle: r.concepto || '', importe: Number(r.importe) });
+    add('taller_recibo', r.recibo_generado_por, r.recibo_generado_en, { alumno, detalle, importe: Number(r.importe) });
+    add('taller_enviado', r.enviado_por, r.fecha_envio_whatsapp, { alumno, detalle });
+    add('taller_justificante', r.justificante_por, r.fecha_justificante, {
+      alumno, detalle: r.justificante_papel ? `${detalle} · en papel` : detalle
+    });
+    const pagos = pagosDeTaller.get(r.id) || [];
+    const cobrado = r.estado === 'pagado' && r.fecha_pago;
+    const tCobro = cobrado ? Date.parse(r.fecha_pago) : 0;
+    if (cobrado) {
+      // Lo que entró al darlo por cobrado: el total menos los plazos anteriores.
+      const antes = pagos
+        .filter(p => Date.parse(p.created_at) < tCobro - CERCA_MS)
+        .reduce((s, p) => s + Number(p.importe || 0), 0);
+      add(r.cobro_rapido ? 'taller_cobro_rapido' : 'taller_cobro', r.cobrado_por, r.fecha_pago, {
+        alumno, dinero: 'entra', importe: Math.max(0, Number(r.importe) - antes), detalle: [detalle, r.cuenta].filter(Boolean).join(' · ')
+      });
+    }
+    for (const p of pagos) {
+      // El plazo que cierra el cobro ya cuenta dentro de su "Cobro".
+      if (cobrado && r.cobrado_por === p.creado_por && Math.abs(Date.parse(p.created_at) - tCobro) <= CERCA_MS) continue;
+      add('taller_pago_parcial', p.creado_por, p.created_at, {
+        alumno, dinero: 'entra', importe: Number(p.importe), detalle: [detalle, p.cuenta].filter(Boolean).join(' · ')
+      });
+    }
+  }
+
   // Lo que apunta la propia app en `actividad` (nombre del tipo = TIPOS[tipo]).
   for (const a of d.actividad || []) {
     add(a.tipo, a.profesor_id, a.fecha, {
@@ -228,7 +271,7 @@ export function construirEventos(d, h = {}) {
 const COLAPSABLES = {
   recibo_generado: 'Recibos generados', justificante: 'Justificantes enviados',
   justificante_papel: 'Justificantes en papel', recibo_enviado: 'Recibos enviados',
-  recibo_pendiente: 'Recibos vueltos a pendiente'
+  recibo_pendiente: 'Recibos vueltos a pendiente', taller_recibo: 'Recibos de taller generados'
 };
 export function colapsarRafagas(eventos) {
   const orden = eventos.slice().sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));

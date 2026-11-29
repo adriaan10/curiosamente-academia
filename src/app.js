@@ -2,7 +2,7 @@
 // Vistas: configuración inicial, login, alumnos, recibos e historial, ajustes.
 import { createClient } from '@supabase/supabase-js';
 import { importeALetras } from './lib/numeroALetras.js';
-import { generarReciboPdf, nombreArchivoRecibo } from './lib/pdf.js';
+import { generarReciboPdf, generarReciboTallerPdf, nombreArchivoRecibo } from './lib/pdf.js';
 import {
   MESES, conceptoDesdeMeses, hoyDDMMAAAA, telefonoWa,
   formatoImporte, aCsv, escapeHtml, mesesDeRecibo, mismosMesesDeRecibo
@@ -15,6 +15,12 @@ import {
   primerNombre, limpiarVariable, rellenarPlantilla, parsearDestinatarios, sinTelefonosRepetidos, unirNombres, familiasDeAlumnos
 } from './lib/mensajes.js';
 import { asisteEnDia, apuntadosEnDia, diasDeClase, normalizarDias, alternarDia } from './lib/clases.js';
+import {
+  normalizarTramos, anadirTramo, diaEnTramos, quitarTramoCon, diasDeTramos, semanasDeTramos, mesesDeTramos, etiquetaTramo,
+  textoTramos, etiquetaSemana, textoSemanas, nombreDeTaller, conceptoTaller, datoWhatsAppTaller, fraseWhatsAppTaller,
+  semanasDelMes, sumarMeses, esFinDeSemana, calcularImporte, tramosRepetidos, restarTramos, diasOcupados,
+  situacionTaller, FILTROS_SITUACION, resumenSituacion, cobradoDe, pendienteDe, cobradoEnMes
+} from './lib/talleres.js';
 
 const S = {
   cfg: {},
@@ -33,6 +39,11 @@ const S = {
   profesorHorario: [],
   profesorHorarioCambios: [],
   recibosCorrecciones: [],
+  talleres: [],        // pestaña Talleres (solo admin): tipos de taller…
+  tallerAlumnos: [],   // …niños que solo van a talleres…
+  tallerRecibos: [],   // …y los apuntados (cada uno es su recibo)
+  tallerPagos: [],     // pagos a plazos de los talleres
+  talleresVista: null, // filtros de esa pantalla (ver estadoTalleres)
   plantillasMensajes: [], // plantillas de WhatsApp de la pestaña Mensajes (solo admin)
   mensajesEnviados: [],   // historial de esos mensajes
   msg: null,              // estado de la pantalla Mensajes (ver msgEstado)
@@ -57,7 +68,7 @@ const S = {
   mov: { alcance: '', modo: 'dia', ancla: '', prof: '', cat: '' },
   recibosSeleccionados: new Set(),
   vistaRosterRecibos: false,
-  filtros: { texto: '', asignatura: '', estado: 'activo', profesor: '', textoRecibo: '' },
+  filtros: { texto: '', asignatura: '', estado: 'activo', profesor: '', textoRecibo: '', taller: '' },
   logoBase64: null,
   actualizacionPendiente: null,
   actualizacionNecesitaReinicio: false
@@ -88,6 +99,11 @@ function reiniciarEstadoSesion() {
   S.profesorHorarioCambios = [];
   S.recibosCorrecciones = [];
   S.actividad = [];
+  S.talleres = [];
+  S.tallerAlumnos = [];
+  S.tallerRecibos = [];
+  S.tallerPagos = [];
+  S.talleresVista = null;
   S.plantillasMensajes = [];
   S.mensajesEnviados = [];
   S.msg = null;
@@ -109,7 +125,7 @@ function reiniciarEstadoSesion() {
   S.mov = { alcance: '', modo: 'dia', ancla: '', prof: '', cat: '' };
   S.recibosSeleccionados = new Set();
   S.vistaRosterRecibos = false;
-  S.filtros = { texto: '', asignatura: '', estado: 'activo', profesor: '', textoRecibo: '' };
+  S.filtros = { texto: '', asignatura: '', estado: 'activo', profesor: '', textoRecibo: '', taller: '' };
 }
 
 const $app = () => document.getElementById('app');
@@ -207,7 +223,7 @@ async function cargarTodo() {
   else S.profAsig = profAsig.data || [];
   await Promise.all([
     cargarAlumnos(), cargarRecibos(), cargarClases(), cargarNotas(), cargarFaltas(),
-    cargarHorarioTrabajo(), cargarMovimientosHorarioTrabajo(), cargarMovimientosCorrecciones(), cargarActividad(), cargarMensajes(), cargarCambiosHorario(), cargarReactivaciones(), cargarBajasAsignatura(),
+    cargarHorarioTrabajo(), cargarMovimientosHorarioTrabajo(), cargarMovimientosCorrecciones(), cargarActividad(), cargarMensajes(), cargarTalleres(), cargarCambiosHorario(), cargarReactivaciones(), cargarBajasAsignatura(),
     cargarFinanzas(), cargarFinanzasCategorias(), cargarCuentasSaldoInicial(), cargarAvisosDescartados()
   ]);
   backupAutomatico();
@@ -232,7 +248,8 @@ const TABLAS_TIEMPO_REAL = [
   'alumnos', 'matriculas', 'clases', 'clase_asignaturas', 'clase_horarios', 'clase_alumnos', 'clase_excepciones',
   'recibos', 'notas', 'profesor_horario', 'cambios_horario', 'reactivaciones_alumno', 'bajas_asignatura', 'faltas_alumnos',
   'finanzas_movimientos', 'finanzas_categorias', 'profesores', 'asignaturas', 'profesor_asignaturas',
-  'cuentas_saldo_inicial', 'avisos_descartados', 'recibo_pagos', 'actividad'
+  'cuentas_saldo_inicial', 'avisos_descartados', 'recibo_pagos', 'actividad',
+  'talleres', 'taller_alumnos', 'taller_recibos', 'taller_pagos' // (toda tabla de aquí debe estar publicada en supabase_realtime)
 ];
 
 let canalTiempoReal = null;
@@ -305,7 +322,7 @@ async function recargarTrasCambioRemoto() {
     S.sb.from('asignaturas').select('*').order('id'),
     S.sb.from('profesor_asignaturas').select('*'),
     cargarAlumnos(), cargarRecibos(), cargarClases(), cargarNotas(), cargarFaltas(),
-    cargarHorarioTrabajo(), cargarMovimientosHorarioTrabajo(), cargarMovimientosCorrecciones(), cargarActividad(), cargarMensajes(), cargarCambiosHorario(), cargarReactivaciones(), cargarBajasAsignatura(),
+    cargarHorarioTrabajo(), cargarMovimientosHorarioTrabajo(), cargarMovimientosCorrecciones(), cargarActividad(), cargarMensajes(), cargarTalleres(), cargarCambiosHorario(), cargarReactivaciones(), cargarBajasAsignatura(),
     cargarFinanzas(), cargarFinanzasCategorias(), cargarCuentasSaldoInicial(), cargarAvisosDescartados()
   ]);
   // Si alguna de estas tres falla (un hipo de red, el token de sesión
@@ -487,6 +504,26 @@ async function cargarMensajes() {
   else S.mensajesEnviados = hist.data || [];
 }
 
+// Talleres (solo admin: la RLS no da nada al resto).
+async function cargarTalleres() {
+  if (!S.profesor?.es_admin) { S.talleres = []; S.tallerAlumnos = []; S.tallerRecibos = []; S.tallerPagos = []; return; }
+  const [tipos, externos, recibos, pagos] = await Promise.all([
+    S.sb.from('talleres').select('*').order('nombre'),
+    S.sb.from('taller_alumnos').select('*').order('nombre'),
+    S.sb.from('taller_recibos').select('*').order('created_at', { ascending: false }),
+    S.sb.from('taller_pagos').select('*').order('created_at')
+  ]);
+  const error = tipos.error || externos.error || recibos.error || pagos.error;
+  if (error) return avisar('Error cargando talleres: ' + error.message, true);
+  S.talleres = tipos.data || [];
+  S.tallerAlumnos = externos.data || [];
+  S.tallerPagos = pagos.data || [];
+  // Cada apuntado lleva la cuenta de sus pagos sin justificante (para el control).
+  S.tallerRecibos = (recibos.data || []).map(r => ({
+    ...r, pagos_sin_avisar: S.tallerPagos.filter(p => p.taller_recibo_id === r.id && !p.justificante_enviado_en).length
+  }));
+}
+
 // Registro de actividad (tabla `actividad`): lo que hace cada profesor y no
 // queda guardado en ninguna otra tabla. La RLS da a cada uno lo suyo y a
 // quien tenga ve_movimientos_profesores, todo. Solo los últimos 120 días, en
@@ -547,7 +584,11 @@ async function backupAutomatico() {
       fecha: new Date().toISOString(),
       usuario: S.profesor?.email,
       alumnos: S.alumnos,
-      recibos: S.recibos
+      recibos: S.recibos,
+      talleres: S.talleres,
+      tallerAlumnos: S.tallerAlumnos,
+      tallerRecibos: S.tallerRecibos,
+      tallerPagos: S.tallerPagos
     }, null, 2));
   } catch { /* el backup nunca debe bloquear el uso de la app */ }
 }
@@ -854,6 +895,7 @@ function renderMain() {
       <button data-v="clases" class="tab ${S.vista === 'clases' ? 'activa' : ''}">Clases</button>
       <button data-v="horario" class="tab ${S.vista === 'horario' ? 'activa' : ''}">Horario</button>
       <button data-v="recibos" class="tab ${S.vista === 'recibos' ? 'activa' : ''}">Recibos</button>
+      ${esAdmin ? `<button data-v="talleres" class="tab ${S.vista === 'talleres' ? 'activa' : ''}">Talleres</button>` : ''}
       <button data-v="notas" class="tab ${S.vista === 'notas' ? 'activa' : ''}">Notas</button>
       <button data-v="profesores" class="tab ${S.vista === 'profesores' ? 'activa' : ''}">Profesores</button>
       ${esAdmin ? `<button data-v="mensajes" class="tab ${S.vista === 'mensajes' ? 'activa' : ''}">Mensajes</button>` : ''}
@@ -900,6 +942,7 @@ function renderVistaActual() {
   else if (S.vista === 'notas') renderNotas();
   else if (S.vista === 'profesores') renderProfesores();
   else if (S.vista === 'mensajes') renderMensajes();
+  else if (S.vista === 'talleres') renderTalleres();
   else if (S.vista === 'finanzas') renderFinanzas();
   else if (S.vista === 'reestructuracion') renderReestructuracion();
   else if (S.vista === 'admin-revisor') renderAdminRevisor();
@@ -1169,6 +1212,30 @@ function filaRevisorSinRecibo(a) {
   </tr>`;
 }
 
+// Talleres en el resumen del mes (aparte de las mensualidades): lo cobrado
+// ESE mes (los talleres cuentan cuando se cobran) y lo que sigue pendiente de
+// semanas de ese mes.
+function revisorTalleresDelMes(mes) {
+  const conDinero = S.tallerRecibos.filter(r => cobradoEnMes(r, S.tallerPagos, mes) > 0);
+  const pendientes = S.tallerRecibos.filter(r => r.estado !== 'pagado'
+    && diasDeTramos(r.tramos).some(d => claveMes(d) === mes));
+  // (cobrado gratis en el mes: no mueve dinero, pero también se enseña)
+  const gratis = S.tallerRecibos.filter(r => r.estado === 'pagado' && !Number(r.importe) && claveMes(fechaISO(new Date(r.fecha_pago))) === mes);
+  const lista = [...new Set([...pendientes, ...conDinero, ...gratis])];
+  if (!lista.length) return '';
+  const cobradoMes = conDinero.reduce((s, r) => s + cobradoEnMes(r, S.tallerPagos, mes), 0);
+  const porCobrar = pendientes.reduce((s, r) => s + pendienteDe(r), 0);
+  return `<h3 class="mes-seccion">🎨 Talleres <small>${formatoImporte(cobradoMes)}€ cobrados este mes${pendientes.length ? ` · ${formatoImporte(porCobrar)}€ pendientes` : ''}</small></h3>
+    <table><thead><tr><th>Alumno / alumna</th><th>Taller</th><th>Fechas</th><th>Total</th><th>Estado</th></tr></thead>
+    <tbody>${lista.map(r => `<tr>
+      <td><strong>${e(nombreEnTaller(r))}</strong>${numeroTaller(r) ? `<br><small>${numeroTaller(r)}</small>` : ''}</td>
+      <td>${chipTaller(r.taller_id)}</td>
+      <td><small>${e(textoTramos(r.tramos))}</small></td>
+      <td><strong>${formatoImporte(Number(r.importe))}€</strong></td>
+      <td>${chipCortoTaller(r)}</td>
+    </tr>`).join('')}</tbody></table>`;
+}
+
 function tablaRevisor(titulo, filasHtml) {
   if (!filasHtml.length) return '';
   return `<h3 class="mes-seccion">${titulo} <small>${filasHtml.length}</small></h3>
@@ -1297,7 +1364,8 @@ function renderRevisorResumen(filtroProf) {
   ${tablaRevisor('Pendientes de pago', pendientesPago.map(filaRevisorRecibo))}
   ${tablaRevisor('Pagos parciales', parciales.map(filaRevisorRecibo))}
   ${tablaRevisor('Justificantes por enviar', pagadosPorEnviar.map(filaRevisorRecibo))}
-  ${tablaRevisor('Cobrados', cobrados.map(filaRevisorRecibo))}`;
+  ${tablaRevisor('Cobrados', cobrados.map(filaRevisorRecibo))}
+  ${filtroProf ? '' : revisorTalleresDelMes(mes)}`;
 
   const arMesAnt = document.getElementById('ar-mes-ant');
   const arMesSig = document.getElementById('ar-mes-sig');
@@ -1917,7 +1985,7 @@ function alumnosFiltrados() {
 
 function renderAlumnos() {
   const esAdmin = S.profesor?.es_admin;
-  const lista = alumnosFiltrados();
+  const lista = alumnosDeLaPestana();
   document.getElementById('contenido').innerHTML = `
   <div class="barra">
     <input id="f-texto" type="search" placeholder="Buscar alumno o teléfono…" value="${e(S.filtros.texto)}">
@@ -1934,6 +2002,11 @@ function renderAlumnos() {
       <option value="">Todos los profesores</option>
       ${profesoresActivos().map(p => `<option value="${p.id}" ${p.id === S.filtros.profesor ? 'selected' : ''}>${e(p.nombre)}</option>`).join('')}
     </select>` : `<label class="check-inline"><input type="checkbox" id="f-todos" ${S.filtros.verTodos ? 'checked' : ''}> Toda la academia</label>`}
+    ${esAdmin && S.talleres.length ? `<select id="f-taller">
+      <option value="">🎨 Talleres: sin filtrar</option>
+      <option value="alguno" ${S.filtros.taller === 'alguno' ? 'selected' : ''}>🎨 En algún taller</option>
+      ${S.talleres.map(t => `<option value="${t.id}" ${S.filtros.taller === t.id ? 'selected' : ''}>🎨 ${e(t.nombre)}</option>`).join('')}
+    </select>` : ''}
     <span class="flex1"></span>
     <button class="btn" id="btn-csv">Exportar CSV</button>
     <div class="btns-columna">
@@ -1951,7 +2024,7 @@ function renderAlumnos() {
     </tr></thead>
     <tbody>
     ${juntarHermanastros(lista, a => a.id).map(a => `<tr class="${a.estado === 'baja' ? 'apagado' : ''}">
-      <td><strong>${e(a.nombre)}</strong>${a.matricula_importe != null ? ' <span class="badge-matricula" title="Tiene matrícula puesta en la ficha">M</span>' : ''}${chipHermanastros(nombresHermanastrosDe(a.id)) ? ' ' + chipHermanastros(nombresHermanastrosDe(a.id)) : ''}${a.tutor_nombre ? `<br><small>Tutor: ${e(a.tutor_nombre)}</small>` : ''}${a.empieza_proximo_mes ? '<br><small>⏳ Empieza el próximo mes</small>' : ''}</td>
+      <td><strong>${e(a.nombre)}</strong>${a.matricula_importe != null ? ' <span class="badge-matricula" title="Tiene matrícula puesta en la ficha">M</span>' : ''}${chipHermanastros(nombresHermanastrosDe(a.id)) ? ' ' + chipHermanastros(nombresHermanastrosDe(a.id)) : ''}${a.tutor_nombre ? `<br><small>Tutor: ${e(a.tutor_nombre)}</small>` : ''}${a.empieza_proximo_mes ? '<br><small>⏳ Empieza el próximo mes</small>' : ''}${chipsTalleresDeAlumno(a.id) ? `<br>${chipsTalleresDeAlumno(a.id)}` : ''}</td>
       <td>${(a.matriculas || []).map(m => chipAsignatura(m)).join(' ')
         || '<small>Sin asignaturas</small>'}</td>
       <td>${e(telefonosParaLista(a))}</td>
@@ -1975,6 +2048,8 @@ function renderAlumnos() {
   if (fp) fp.onchange = (ev) => { S.filtros.profesor = ev.target.value; rerender(); };
   const ft = document.getElementById('f-todos');
   if (ft) ft.onchange = (ev) => { S.filtros.verTodos = ev.target.checked; rerender(); };
+  const fTaller = document.getElementById('f-taller');
+  if (fTaller) fTaller.onchange = (ev) => { S.filtros.taller = ev.target.value; rerender(); };
   document.getElementById('btn-nuevo').onclick = () => modalAlumno(null);
   document.getElementById('btn-modificaciones').onclick = () => modalModificaciones();
   const btnHermanastros = document.getElementById('btn-hermanastros');
@@ -2164,7 +2239,7 @@ function todosLosMovimientos() {
     recibos: S.recibos, reciboPagos: S.reciboPagos, alumnos: S.alumnos, faltas: S.faltas, clases: S.clases,
     cambiosHorario: S.cambiosHorario, reactivaciones: S.reactivaciones, bajasAsignatura: S.bajasAsignatura,
     profesorHorarioCambios: S.profesorHorarioCambios, recibosCorrecciones: S.recibosCorrecciones,
-    finanzas: S.finanzas, actividad: S.actividad
+    finanzas: S.finanzas, actividad: S.actividad, tallerRecibos: S.tallerRecibos, tallerPagos: S.tallerPagos
   }, {
     alumnoNombre: (id) => alumnosPorId.get(id)?.nombre,
     claseNombre: (id) => clasesPorId.get(id)?.nombre,
@@ -2765,6 +2840,1368 @@ async function enviarLoteMensajes() {
   document.getElementById('msg-fin').onclick = () => { cerrarModal(); if (S.vista === 'mensajes') renderMensajes(); };
 }
 
+// ------------------------------------------------------------ talleres
+//
+// Pestaña "Talleres" (solo administradores). Apartado APARTE de los recibos de
+// mensualidad (tablas propias: talleres, taller_alumnos, taller_recibos): un
+// recibo de taller nunca cuenta como mensualidad, no bloquea la generación del
+// mes y no mete a nadie en "alumnos activos". Pasos de cada apuntado:
+// APUNTADO (solo se mete, con sus días y su precio) → RECIBO (se genera cuando
+// se quiera; ahí recibe su número T-) → COBRADO. El cobro entra en Ingresos y
+// gastos ("Talleres") con la fecha en que se cobra. Fechas, concepto,
+// calendario y precios: lib/talleres.js.
+//
+// El WhatsApp usa las plantillas de recibo y de justificante YA aprobadas (la
+// función enviar-whatsapp de siempre, sin cambios); lo que va en su hueco del
+// concepto se adapta a cómo está escrita cada una (datoWhatsAppTaller).
+
+const COLORES_TALLER = ['#8E5BBF', '#C8506A', '#1A6DC4', '#1E8E4E', '#E07B12', '#00897B', '#B23A8C', '#7B5E3B'];
+
+function estadoTalleres() {
+  if (!S.talleresVista) S.talleresVista = { vista: 'tarjetas', taller: '', modo: 'fichas', fase: '', semana: '', texto: '', orden: 'alumno' };
+  return S.talleresVista;
+}
+const tallerPorId = (id) => S.talleres.find(t => t.id === id);
+const numeroTaller = (r) => (r.referencia != null ? 'T-' + String(r.referencia).padStart(5, '0') : '');
+const nombreEnTaller = (r) => (r.alumno_id && S.alumnos.find(a => a.id === r.alumno_id)?.nombre) || r.alumno_nombre;
+const esSoloTalleres = (r) => Boolean(r.taller_alumno_id);
+// En qué paso está: 'apuntado' (sin recibo) · 'recibo' (por cobrar) · 'cobrado'
+const faseTaller = (r) => (r.estado === 'pagado' ? 'cobrado' : r.referencia != null ? 'recibo' : 'apuntado');
+const NOMBRE_FASE = { apuntado: 'sin recibo', recibo: 'pendiente', cobrado: 'cobrado' };
+const euros = (n) => `${formatoImporte(Number(n))}€`;
+const sumaImportes = (lista) => lista.reduce((s, r) => s + Number(r.importe), 0);
+const diaCorto = (iso) => fmtFecha(fechaISO(new Date(iso)));
+// Para los cuadros de texto: 45.5 -> "45,50"
+const eurosParaCampo = (n) => (Number(n) ? formatoImporte(Number(n)) : (n === 0 || n === '0' ? '0' : ''));
+// "Del 21 dic al 1 ene" · "7 dic"
+const textoDelAl = (t) => (t.desde === t.hasta
+  ? etiquetaTramo(t)
+  : `Del ${etiquetaTramo({ desde: t.desde, hasta: t.desde })} al ${etiquetaTramo({ desde: t.hasta, hasta: t.hasta })}`);
+const fechasDelTaller = (t) => (t?.fecha_desde ? { desde: t.fecha_desde, hasta: t.fecha_hasta } : null);
+
+function chipTaller(tallerId) {
+  const t = tallerPorId(tallerId);
+  return `<span class="tl-chip" style="--c:${e(t?.color || '#8E5BBF')}">${e(t?.nombre || 'Taller')}</span>`;
+}
+
+// ------- cobros: los mismos tres que en los recibos de la academia
+const pagosGuardadosTaller = (id) => S.tallerPagos.filter(p => p.taller_recibo_id === id);
+const parcialDeTaller = (r) => (r.estado !== 'pagado' ? Number(r.importe_parcial) || 0 : 0);
+const enCentimos = (n) => Math.round(Number(n) * 100);
+// "Efectivo", "Banco" o "Efectivo + Banco" (a plazos pueden ser las dos).
+function textoCuentasTaller(r) {
+  const deLosPagos = pagosGuardadosTaller(r.id).map(p => p.cuenta);
+  const cuentas = deLosPagos.length ? ['efectivo', 'banco'].filter(c => deLosPagos.includes(c)) : (r.cuenta ? [r.cuenta] : []);
+  return cuentas.map(c => (c === 'banco' ? 'Banco' : 'Efectivo')).join(' + ');
+}
+// Igual que en la academia: sin haber enviado el recibo (ni cobrado nada) se
+// cobra con "Cobro rápido"; si ya se envió o va a plazos, con "Cobrado".
+const tocaCobroRapido = (r) => !r.fecha_envio_whatsapp && !parcialDeTaller(r);
+function botonesCobroTaller(r, tam = '') {
+  const cobrar = tocaCobroRapido(r)
+    ? `<button type="button" class="btn ${tam} cobro-rapido" data-tl-rapido="${r.id}" title="Cobrado en persona al momento, sin enviar nada">⚡ Cobro rápido</button>`
+    : `<button type="button" class="btn ${tam} pagar" data-tl-cobrar="${r.id}">✓ Cobrado</button>`;
+  const plazos = Number(r.importe) > 0
+    ? `<button type="button" class="btn ${tam} pago-incompleto" data-tl-incompleto="${r.id}" title="Registrar un pago parcial">Pago incompleto</button>` : '';
+  return cobrar + plazos;
+}
+// Estado (mismo texto y color que en los recibos), lo que queda y los avisos.
+function chipsEstadoTaller(r) {
+  if (r.referencia == null) return '';
+  const estado = estadoRecibo({
+    cobro_rapido: r.cobro_rapido, fecha_envio_whatsapp: r.fecha_envio_whatsapp,
+    fecha_envio_whatsapp_pago: r.fecha_justificante, justificante_papel: r.justificante_papel
+  }, r.estado === 'pagado');
+  const parcial = parcialDeTaller(r);
+  const sinAvisar = r.pagos_sin_avisar || 0;
+  const aviso = sinAvisar
+    ? `<span class="chip justificante-no" title="Hay pagos de este recibo a los que todavía no se ha mandado el justificante">⚠ ${sinAvisar} pago${sinAvisar === 1 ? '' : 's'} sin justificante</span>`
+    : '<span class="chip justificante-si" title="Todos los pagos de este recibo ya tienen su justificante enviado">✓ Justificante enviado</span>';
+  return `<div class="estado-chips">
+    <span class="chip ${estado.clase}">${estado.texto}</span>
+    ${parcial ? `<span class="chip pago-parcial" title="Ya han pagado ${euros(parcial)} de ${euros(r.importe)}">Quedan ${euros(pendienteDe(r))}</span>${aviso}` : ''}
+  </div>`;
+}
+// Para las tablas (Admin Revisor y ficha del alumno).
+function chipCortoTaller(r) {
+  if (parcialDeTaller(r)) return `<span class="chip pago-parcial">Quedan ${euros(pendienteDe(r))}</span>`;
+  if (r.estado === 'pagado') {
+    return r.cobro_rapido ? '<span class="chip cobro-rapido">cobro rápido</span>' : '<span class="chip pagado">cobrado</span>';
+  }
+  return `<span class="chip pendiente">${NOMBRE_FASE[faseTaller(r)]}</span>`;
+}
+async function pagosDeTaller(id) {
+  const { data, error } = await S.sb.from('taller_pagos').select('*').eq('taller_recibo_id', id).order('created_at');
+  return error ? null : (data || []);
+}
+
+// ------- calendario dibujado
+// Dos meses a la vista. Se pulsa el PRIMER día y luego el ÚLTIMO y el tramo
+// queda pintado. Con `varios`, se pueden marcar varios tramos y pulsar uno
+// marcado lo quita; sin él, solo hay uno (cada selección sustituye a la
+// anterior). `sombra` = fechas del taller, que se ven de fondo. `ocupados` =
+// días que el alumno ya tiene en ese taller: salen rayados y no se pueden coger.
+function montarCalendario(caja, { tramos = [], varios = true, sombra = null, ocupados = [], alCambiar }) {
+  let marcados = normalizarTramos(tramos);
+  let inicio = null;
+  let noSePuede = ''; // motivo del último toque rechazado
+  let mes = (marcados[0]?.desde || sombra?.desde || fechaISO(new Date())).slice(0, 7);
+
+  const cambiar = (nuevos) => { marcados = normalizarTramos(nuevos); alCambiar(marcados); };
+  const dibujarMes = (m) => {
+    const [anio, n] = m.split('-').map(Number);
+    const hoy = fechaISO(new Date());
+    return `<div class="cal-mes"><div class="cal-mes-titulo">${MESES[n - 1]} ${anio}</div>
+      <div class="cal-rejilla">
+        ${['L', 'M', 'X', 'J', 'V', 'S', 'D'].map(x => `<span class="cal-cab">${x}</span>`).join('')}
+        ${semanasDelMes(m).flat().map(d => {
+          if (!d) return '<span></span>';
+          const t = marcados.find(x => d >= x.desde && d <= x.hasta);
+          const cogido = diaEnTramos(ocupados, d);
+          const clases = ['cal-dia', esFinDeSemana(d) && 'finde', sombra && d >= sombra.desde && d <= sombra.hasta && 'del-taller',
+            cogido && 'ocupado', t && 'marcado', t && d === t.desde && 'desde', t && d === t.hasta && 'hasta', d === inicio && 'inicio', d === hoy && 'hoy']
+            .filter(Boolean).join(' ');
+          return `<button type="button" class="${clases}" data-cal="${d}"${cogido ? ' title="Ya está apuntado este día"' : ''}>${Number(d.slice(8))}</button>`;
+        }).join('')}
+      </div></div>`;
+  };
+  const pintar = () => {
+    const ayuda = inicio ? '👉 Ahora pulsa el <strong>último</strong> día (o el mismo, si es un solo día).'
+      : (marcados.length && !varios) ? 'Pulsa otro día si quieres cambiar las fechas.'
+        : `Pulsa el <strong>primer</strong> día y luego el <strong>último</strong>.${varios && marcados.length ? ' Puedes marcar más tramos.' : ''}`;
+    caja.innerHTML = `<div class="cal">
+      <div class="cal-nav">
+        <button type="button" class="btn chico" data-cal-mover="-1">‹ Antes</button>
+        <span class="cal-ayuda ${noSePuede ? 'mal' : ''}">${noSePuede || ayuda}</span>
+        <button type="button" class="btn chico" data-cal-mover="1">Después ›</button>
+      </div>
+      <div class="cal-meses">${dibujarMes(mes)}${dibujarMes(sumarMeses(mes, 1))}</div>
+      <div class="cal-elegido">${marcados.length
+        ? marcados.map((t, i) => `<span class="cal-tramo">📅 ${e(textoDelAl(t))}<button type="button" data-cal-quitar="${i}" title="Quitar estas fechas">✕</button></span>`).join('')
+        : '<span class="cal-nada">Ninguna fecha elegida todavía.</span>'}</div>
+    </div>`;
+    caja.querySelectorAll('[data-cal-mover]').forEach(b => b.onclick = () => { noSePuede = ''; mes = sumarMeses(mes, Number(b.dataset.calMover)); pintar(); });
+    caja.querySelectorAll('[data-cal-quitar]').forEach(b => b.onclick = () => {
+      inicio = null;
+      cambiar(marcados.filter((_, i) => i !== Number(b.dataset.calQuitar)));
+      pintar();
+    });
+    caja.querySelectorAll('[data-cal]').forEach(b => b.onclick = () => {
+      const d = b.dataset.cal;
+      noSePuede = '';
+      if (diaEnTramos(ocupados, d)) {
+        noSePuede = '🚫 Ese día ya lo tiene apuntado en este taller.';
+      } else if (inicio) {
+        const [a, z] = [inicio, d].sort();
+        inicio = null;
+        if (diasDeTramos([{ desde: a, hasta: z }]).some(x => diaEnTramos(ocupados, x))) {
+          noSePuede = '🚫 Entre esos dos días hay fechas que ya tiene: marca solo los días libres.';
+        } else cambiar(varios ? anadirTramo(marcados, a, z) : [{ desde: a, hasta: z }]);
+      } else if (varios && diaEnTramos(marcados, d)) {
+        cambiar(quitarTramoCon(marcados, d));
+      } else {
+        inicio = d;
+        if (!varios) cambiar([]);
+      }
+      pintar();
+    });
+  };
+  // Mientras se elige, se va "dibujando" el tramo al pasar el ratón.
+  caja.onmouseover = (ev) => {
+    const b = ev.target.closest('[data-cal]');
+    if (!inicio || !b) return;
+    const [a, z] = [inicio, b.dataset.cal].sort();
+    caja.querySelectorAll('[data-cal]').forEach(x => x.classList.toggle('previa', x.dataset.cal >= a && x.dataset.cal <= z));
+  };
+  pintar();
+  return {
+    aMedias: () => Boolean(inicio),
+    poner: (nuevos) => {
+      inicio = null;
+      noSePuede = '';
+      cambiar(restarTramos(nuevos, ocupados));
+      if (marcados[0]) mes = marcados[0].desde.slice(0, 7);
+      pintar();
+    }
+  };
+}
+
+// ------- datos de un participante
+// Teléfono y persona de contacto de un alumno de la academia, con el mismo
+// criterio que sus recibos (y con padres separados, el que haya).
+function contactoDeAlumnoAcademia(a) {
+  return {
+    nombre: a.facturacion_nombre || a.tutor_nombre || a.madre_nombre || a.padre_nombre || a.nombre || '',
+    telefono: a.telefono || a.tutor_telefono || a.madre_telefono || a.padre_telefono || ''
+  };
+}
+
+// ------- PDF
+async function pdfDeTaller(r, pagado) {
+  const taller = tallerPorId(r.taller_id);
+  // A plazos: sello "PAGO PARCIAL" con lo pagado, lo pendiente y el último abono.
+  let parcial = null, fechaParcial = null, pagosIds = [];
+  if (!pagado && parcialDeTaller(r)) {
+    const pagos = await pagosDeTaller(r.id);
+    if (!pagos) throw new Error('no se pudieron leer los pagos del recibo');
+    const resumen = resumenJustificanteParcial(pagos, r.importe_parcial);
+    pagosIds = resumen.ids;
+    parcial = {
+      pagadoCifra: formatoImporte(parcialDeTaller(r)),
+      pendienteCifra: formatoImporte(pendienteDe(r)),
+      ultimoCifra: resumen.importe != null ? formatoImporte(resumen.importe) : undefined
+    };
+    fechaParcial = resumen.fecha ? fmtFecha(String(resumen.fecha).slice(0, 10)) : hoyDDMMAAAA();
+  }
+  const bytes = await generarReciboTallerPdf({
+    numero: numeroTaller(r),
+    fechaEmision: diaCorto(r.recibo_generado_en || Date.now()),
+    alumno: nombreEnTaller(r),
+    taller: nombreDeTaller(taller?.nombre || 'Taller'),
+    concepto: r.concepto,
+    cantidadLetras: importeALetras(Number(r.importe)),
+    fechas: normalizarTramos(r.tramos).map(etiquetaTramo),
+    precio: formatoImporte(Number(r.precio)),
+    descuento: formatoImporte(Number(r.descuento)),
+    total: formatoImporte(Number(r.importe)),
+    pagado,
+    fechaPago: pagado ? (r.fecha_pago ? diaCorto(r.fecha_pago) : null) : fechaParcial,
+    formaPago: pagado ? textoCuentasTaller(r).toLowerCase() : null,
+    pagoParcial: parcial,
+    logoPngBase64: S.logoBase64
+  });
+  return { bytes, pagosIds, nombreArchivo: nombreArchivoRecibo(nombreEnTaller(r), r.concepto, pagado || (parcial ? 'parcial' : false)) };
+}
+
+// Guarda y abre el PDF (en la web se descarga).
+async function abrirPdfTaller(r) {
+  const { bytes, nombreArchivo } = await pdfDeTaller(r, r.estado === 'pagado');
+  const ruta = await window.api.savePdf(Array.from(bytes), nombreArchivo);
+  if (ruta) await window.api.openPdf(ruta);
+}
+
+// ------- WhatsApp
+// tipo: 'recibo' | 'pago' | 'parcial' (las tres plantillas ya aprobadas). Manda
+// y apunta el envío; no pregunta ni repinta. Devuelve { ok, error, simulado }.
+async function mandarTallerPorWhatsApp(r, tipo) {
+  const tel = telefonoWa(r.telefono);
+  if (!tel) return { ok: false, error: 'sin teléfono válido' };
+  try {
+    const { bytes, nombreArchivo, pagosIds } = await pdfDeTaller(r, tipo === 'pago');
+    const { data, error } = await S.sb.functions.invoke('enviar-whatsapp', {
+      body: {
+        tipo, telefono: tel,
+        nombre: primerNombre(r.contacto_nombre || nombreEnTaller(r)),
+        concepto: datoWhatsAppTaller(tipo, tallerPorId(r.taller_id)?.nombre || 'Taller', r.tramos),
+        importe: formatoImporte(Number(r.importe)),
+        ...(tipo === 'parcial' ? { pendiente: formatoImporte(pendienteDe(r)) } : {}),
+        pdfBase64: bytesABase64(bytes), nombreArchivo
+      }
+    });
+    if (error) return { ok: false, error: 'el servidor rechazó el envío' };
+    if (!data?.ok) return { ok: false, error: data?.error || 'error desconocido' };
+    if (data.simulado) return { ok: true, simulado: true };
+    const ahora = new Date().toISOString();
+    if (tipo === 'parcial') {
+      // Los pagos que recoge este justificante quedan marcados como avisados.
+      if (!pagosIds.length) return { ok: true };
+      const { error: e2 } = await S.sb.from('taller_pagos')
+        .update({ justificante_enviado_en: ahora, justificante_enviado_por: S.profesor.id }).in('id', pagosIds);
+      return { ok: true, errorMarca: e2?.message };
+    }
+    const cambios = tipo === 'pago'
+      ? { fecha_justificante: ahora, justificante_por: S.profesor.id, justificante_papel: false }
+      : { fecha_envio_whatsapp: ahora, enviado_por: S.profesor.id };
+    const { error: e2 } = await S.sb.from('taller_recibos').update(cambios).eq('id', r.id);
+    return { ok: true, errorMarca: e2?.message };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+}
+
+async function enviarTallerPorWhatsApp(r, tipo) { // tipo: 'recibo' | 'pago'
+  const esPago = tipo === 'pago';
+  if (!telefonoWa(r.telefono)) return avisar('No tiene un teléfono válido: corrígelo con ✎ (si ya está cobrado, dáselo en papel).', true);
+  const frase = fraseWhatsAppTaller(tipo, primerNombre(r.contacto_nombre || nombreEnTaller(r)),
+    datoWhatsAppTaller(tipo, tallerPorId(r.taller_id)?.nombre || 'Taller', r.tramos));
+  if (!(await confirmarAccion(`Se va a mandar ${esPago ? 'el justificante de pago' : 'el recibo'} ${numeroTaller(r)} por WhatsApp a ${r.telefono}. El mensaje empezará así: “${frase}” ¿Enviar?`))) return;
+  const res = await mandarTallerPorWhatsApp(r, tipo);
+  if (!res.ok) return avisar('No se pudo enviar: ' + res.error, true);
+  if (res.simulado) return avisar('WhatsApp aún no está configurado: ha sido una simulación, no se ha enviado nada real.', true);
+  cerrarModal();
+  await cargarTalleres();
+  repintarSiTalleres();
+  avisar(res.errorMarca ? 'Enviado, pero no se pudo guardar que se envió: ' + res.errorMarca : 'Enviado por WhatsApp.', Boolean(res.errorMarca));
+}
+
+function repintarSiTalleres() {
+  if (S.vista === 'talleres') renderTalleres();
+}
+
+// ------- pantalla principal
+function renderTalleres() {
+  if (!S.profesor?.es_admin) { S.vista = 'inicio'; renderInicio(); return; }
+  const V = estadoTalleres();
+  if (V.vista === 'detalle' && !tallerPorId(V.taller)) { V.vista = 'tarjetas'; V.taller = ''; }
+  document.getElementById('contenido').innerHTML = '<div class="tl-pagina" id="tl-pagina"></div>';
+  if (V.vista === 'detalle') pintarDetalleTaller(tallerPorId(V.taller));
+  else if (V.vista === 'todos') pintarDetalleTaller(null);
+  else if (V.vista === 'externos') pintarExternosTaller();
+  else pintarTarjetasTalleres();
+}
+
+function irATalleres(vista, taller = '', fase = '') {
+  const V = estadoTalleres();
+  Object.assign(V, { vista, taller, fase, semana: '', texto: '' });
+  renderTalleres();
+  document.getElementById('contenido').scrollTop = 0;
+}
+
+// Contadores de arriba: lo que falta por hacer. Cada uno es un botón que filtra.
+const CAJAS_TALLER = [
+  { clave: 'sin-recibo', icono: '🧾', texto: 'sin recibo', clase: 'aviso' },
+  { clave: 'sin-enviar', icono: '📨', texto: 'recibos sin enviar', clase: 'aviso' },
+  { clave: 'sin-pagar', icono: '⏳', texto: 'sin pagar', clase: 'pendiente', dinero: true },
+  { clave: 'parciales', icono: '💵', texto: 'pagos parciales', clase: 'parcial', dinero: true },
+  { clave: 'sin-justificante', icono: '📤', texto: 'sin justificante', clase: 'pendiente' },
+  { clave: 'pagados', icono: '✅', texto: 'pagados', clase: 'cobrado', dinero: true }
+];
+function cajasResumen(lista, activo = '') {
+  const r = resumenSituacion(lista);
+  return `<div class="tl-resumen">${CAJAS_TALLER.map(c => `
+    <button type="button" class="${c.clase} ${activo === c.clave ? 'activo' : ''} ${r[c.clave].n ? '' : 'cero'}" data-tl-filtro="${c.clave}" title="Ver solo: ${c.texto}">
+      <span class="tl-resumen-icono">${c.icono}</span>
+      <b>${r[c.clave].n}${c.dinero ? ` <em>${euros(r[c.clave].importe)}</em>` : ''}</b><span>${c.texto}</span>
+    </button>`).join('')}
+  </div>`;
+}
+
+// Los talleres, en tarjetas.
+function pintarTarjetasTalleres() {
+  const pagina = document.getElementById('tl-pagina');
+  const porTaller = (id) => S.tallerRecibos.filter(r => r.taller_id === id);
+  // Los archivados solo salen si tienen apuntados (para no perderlos de vista).
+  const talleres = S.talleres.filter(t => !t.archivado || porTaller(t.id).length)
+    .sort((a, b) => Number(a.archivado) - Number(b.archivado)
+      || String(a.fecha_desde || '9999').localeCompare(String(b.fecha_desde || '9999')) || a.nombre.localeCompare(b.nombre));
+
+  pagina.innerHTML = `
+    <div class="tl-cabecera">
+      <div>
+        <h2>🎨 Talleres</h2>
+        <p class="ayuda">Aparte de las mensualidades.</p>
+      </div>
+      <span class="flex1"></span>
+      <button class="btn" data-tl-ir="externos">👥 Solo de talleres (${S.tallerAlumnos.length})</button>
+      <button class="btn" data-tl-ir="todos">📊 Control de pagos y envíos</button>
+      <button class="btn primario" id="tl-apuntar">+ Apuntar a un taller</button>
+    </div>
+    ${S.tallerRecibos.length ? cajasResumen(S.tallerRecibos) : ''}
+    <div class="tl-tarjetas">
+      ${talleres.map(t => {
+        const lista = porTaller(t.id);
+        const control = resumenSituacion(lista);
+        const falta = [['sin-recibo', '🧾', 'sin recibo'], ['sin-enviar', '📨', 'sin enviar'], ['sin-justificante', '📤', 'sin justificante']]
+          .filter(([k]) => control[k].n).map(([k, icono, texto]) => `<span class="tl-card-aviso">${icono} ${control[k].n} ${texto}</span>`).join('');
+        const porCobrar = lista.reduce((s, r) => s + pendienteDe(r), 0);
+        const cobrado = lista.reduce((s, r) => s + cobradoDe(r), 0);
+        const todosPagados = lista.every(r => r.estado === 'pagado');
+        const nombres = [...new Set(lista.map(nombreEnTaller))];
+        const fechas = fechasDelTaller(t);
+        return `<button type="button" class="tl-card ${t.archivado ? 'archivado' : ''}" data-tl-abrir="${t.id}" style="--c:${e(t.color)}">
+          <span class="tl-card-cab">
+            <span class="tl-card-nombre">${e(t.nombre)}${t.archivado ? ' <small>(archivado)</small>' : ''}</span>
+            <span class="tl-card-fechas">📅 ${fechas ? e(textoDelAl(fechas)) : 'Sin fechas puestas'}</span>
+          </span>
+          <span class="tl-card-cuerpo">
+            <span class="tl-card-gente">
+              ${nombres.slice(0, 5).map(n => `<i title="${e(n)}">${e(inicialesDe(n))}</i>`).join('')}${nombres.length > 5 ? `<i class="mas">+${nombres.length - 5}</i>` : ''}
+              <b>${nombres.length ? `${nombres.length} alumno${nombres.length === 1 ? '' : 's'}` : 'Nadie apuntado todavía'}</b>
+            </span>
+            <span class="tl-card-dinero">
+              <span class="pend"><small>Por cobrar</small><b>${euros(porCobrar)}</b></span>
+              <span class="cob"><small>Cobrado</small><b>${euros(cobrado)}</b></span>
+            </span>
+            ${lista.length ? `<span class="tl-card-progreso"><span>✅ Han pagado <b>${control.pagados.n} de ${lista.length}</b></span><i><u style="width:${Math.round(control.pagados.n / lista.length * 100)}%"></u></i></span>` : ''}
+            <span class="tl-card-pie"><span class="tl-card-avisos">${falta || (lista.length && todosPagados ? '<span class="tl-card-ok">✓ Todo hecho</span>' : '')}</span><span class="tl-card-entrar">Abrir →</span></span>
+          </span>
+        </button>`;
+      }).join('')}
+      <button type="button" class="tl-card tl-card-nueva" id="tl-nuevo-tipo"><span>＋</span>Nuevo taller</button>
+    </div>`;
+
+  document.getElementById('tl-nuevo-tipo').onclick = () => modalTipoTaller(null);
+  document.getElementById('tl-apuntar').onclick = () => modalApuntarTaller({});
+  pagina.querySelectorAll('[data-tl-ir]').forEach(b => b.onclick = () => {
+    if (b.dataset.tlIr === 'todos') estadoTalleres().modo = 'control';
+    irATalleres(b.dataset.tlIr);
+  });
+  pagina.querySelectorAll('[data-tl-filtro]').forEach(b => b.onclick = () => {
+    estadoTalleres().modo = 'control';
+    irATalleres('todos', '', b.dataset.tlFiltro);
+  });
+  pagina.querySelectorAll('[data-tl-abrir]').forEach(b => b.onclick = () => irATalleres('detalle', b.dataset.tlAbrir));
+}
+
+// Un taller por dentro (o, con taller = null, todos los apuntados).
+function pintarDetalleTaller(taller) {
+  const V = estadoTalleres();
+  const pagina = document.getElementById('tl-pagina');
+  const suyos = S.tallerRecibos.filter(r => !taller || r.taller_id === taller.id);
+  const sinRecibo = suyos.filter(FILTROS_SITUACION['sin-recibo']);
+  const semanas = ordenarListaSemanas(suyos);
+  if (V.semana && !semanas.includes(V.semana)) V.semana = '';
+  const fechas = fechasDelTaller(taller);
+
+  pagina.innerHTML = `
+    <button class="btn liso tl-volver" id="tl-volver">← Todos los talleres</button>
+    <div class="tl-banda" style="--c:${e(taller?.color || '#5C1722')}">
+      <div>
+        <h2>${taller ? e(taller.nombre) : '📊 Control de talleres'}</h2>
+        ${taller ? `<p>📅 ${fechas ? e(textoDelAl(fechas)) : 'Sin fechas puestas (ponlas en “Editar taller”)'}</p>` : '<p>De todos los talleres: quién ha pagado y qué falta por enviar</p>'}
+      </div>
+      <span class="flex1"></span>
+      ${taller ? '<button class="btn" id="tl-editar-tipo">✎ Editar taller</button>' : ''}
+      ${sinRecibo.length ? `<button class="btn" id="tl-generar-todos">🧾 Generar todos los recibos (${sinRecibo.length})</button>` : ''}
+      <button class="btn primario" id="tl-apuntar">+ Apuntar alumno</button>
+    </div>
+    ${cajasResumen(suyos, V.fase)}
+    <div class="barra tl-filtros">
+      <div class="segmentos">
+        <button type="button" class="seg ${V.modo === 'control' ? '' : 'activo'}" data-tl-modo="fichas">🗂 Fichas</button>
+        <button type="button" class="seg ${V.modo === 'control' ? 'activo' : ''}" data-tl-modo="control">📊 Control</button>
+      </div>
+      <input id="tl-texto" type="search" placeholder="Buscar alumno, teléfono o recibo…" value="${e(V.texto)}">
+      <select id="tl-fase">
+        <option value="">Todos</option>
+        ${CAJAS_TALLER.map(c => `<option value="${c.clave}" ${V.fase === c.clave ? 'selected' : ''}>Solo ${c.texto}</option>`).join('')}
+      </select>
+      <select id="tl-semana">
+        <option value="">Todas las semanas</option>
+        ${semanas.map(s => `<option value="${s}" ${V.semana === s ? 'selected' : ''}>Semana ${e(etiquetaSemana(s))}</option>`).join('')}
+      </select>
+      <select id="tl-orden">
+        <option value="alumno" ${V.orden === 'alumno' ? 'selected' : ''}>Ordenar por nombre</option>
+        <option value="fecha" ${V.orden === 'fecha' ? 'selected' : ''}>Ordenar por fecha</option>
+        ${taller ? '' : `<option value="taller" ${V.orden === 'taller' ? 'selected' : ''}>Ordenar por taller</option>`}
+        <option value="reciente" ${V.orden === 'reciente' ? 'selected' : ''}>Últimos apuntados</option>
+      </select>
+    </div>
+    <div id="tl-lista"></div>`;
+
+  document.getElementById('tl-volver').onclick = () => irATalleres('tarjetas');
+  document.getElementById('tl-apuntar').onclick = () => modalApuntarTaller({ tallerId: taller?.id || '' });
+  const editar = document.getElementById('tl-editar-tipo');
+  if (editar) editar.onclick = () => modalTipoTaller(taller);
+  const todos = document.getElementById('tl-generar-todos');
+  if (todos) todos.onclick = () => generarRecibosQueFaltan(sinRecibo);
+  const cambiar = (campo) => (ev) => { V[campo] = ev.target.value; pintarFichasTaller(taller); };
+  // El filtro de lo que falta se elige en las cajas de arriba o en el desplegable.
+  const filtrar = (fase) => { V.fase = fase; renderTalleres(); };
+  pagina.querySelectorAll('[data-tl-filtro]').forEach(b => b.onclick = () => filtrar(V.fase === b.dataset.tlFiltro ? '' : b.dataset.tlFiltro));
+  pagina.querySelectorAll('[data-tl-modo]').forEach(b => b.onclick = () => { V.modo = b.dataset.tlModo; renderTalleres(); });
+  document.getElementById('tl-texto').oninput = cambiar('texto');
+  document.getElementById('tl-fase').onchange = (ev) => filtrar(ev.target.value);
+  document.getElementById('tl-semana').onchange = cambiar('semana');
+  document.getElementById('tl-orden').onchange = cambiar('orden');
+  pintarFichasTaller(taller);
+}
+
+const ordenarListaSemanas = (lista) => [...new Set(lista.flatMap(r => r.semanas || []))].sort();
+
+function apuntesFiltrados(taller) {
+  const V = estadoTalleres();
+  const q = apellidosNormalizados(V.texto || '');
+  const lista = S.tallerRecibos.filter(r =>
+    (!taller || r.taller_id === taller.id) &&
+    (!V.fase || FILTROS_SITUACION[V.fase](r)) &&
+    (!V.semana || (r.semanas || []).includes(V.semana)) &&
+    (!q || apellidosNormalizados(`${nombreEnTaller(r)} ${r.contacto_nombre || ''} ${r.telefono || ''} ${numeroTaller(r)}`).includes(q)));
+  const porNombre = (a, b) => nombreEnTaller(a).localeCompare(nombreEnTaller(b));
+  const primera = (r) => normalizarTramos(r.tramos)[0]?.desde || '';
+  const ordenes = {
+    alumno: porNombre,
+    fecha: (a, b) => primera(a).localeCompare(primera(b)) || porNombre(a, b),
+    taller: (a, b) => (tallerPorId(a.taller_id)?.nombre || '').localeCompare(tallerPorId(b.taller_id)?.nombre || '') || porNombre(a, b),
+    reciente: (a, b) => String(b.created_at).localeCompare(String(a.created_at))
+  };
+  return lista.sort(ordenes[V.orden] || porNombre);
+}
+
+// La ficha de cada apuntado: quién, qué días, cuánto, en qué paso va y qué toca.
+function fichaDeApunte(r, conTaller) {
+  const fase = faseTaller(r);
+  const nombre = nombreEnTaller(r);
+  const taller = tallerPorId(r.taller_id);
+  const semanas = (r.semanas || []).length;
+  const parcial = parcialDeTaller(r);
+  const paso = (clase, marca, titulo, detalle) => `<li class="${clase}"><i>${marca}</i><span>${titulo}${detalle ? `<small>${detalle}</small>` : ''}</span></li>`;
+  const pasos = [
+    paso('hecho', '✓', 'Apuntado'),
+    paso(fase === 'apuntado' ? 'toca' : 'hecho', fase === 'apuntado' ? '2' : '✓', 'Recibo', e(numeroTaller(r))),
+    paso(fase === 'cobrado' ? 'hecho' : fase === 'recibo' ? 'toca' : '', fase === 'cobrado' ? '✓' : parcial ? '½' : '3', 'Cobrado',
+      fase === 'cobrado' ? `${e(textoCuentasTaller(r).toLowerCase())} · ${diaCorto(r.fecha_pago)}`
+        : parcial ? `${euros(parcial)} de ${euros(r.importe)}` : '')
+  ].join('');
+  const nota = fase !== 'cobrado' && r.fecha_envio_whatsapp
+    ? `<span class="ok">📨 Recibo enviado el ${diaCorto(r.fecha_envio_whatsapp)}</span>` : '';
+  const acciones = fase === 'apuntado'
+    ? `<button class="btn primario" data-tl-generar="${r.id}">🧾 Generar recibo</button>`
+    : fase === 'recibo'
+      ? `${botonesCobroTaller(r)}
+         ${parcial ? `<button class="btn enviar-parcial ancho-completo" data-tl-parcial="${r.id}" title="Avisar por WhatsApp de cuánto llevan pagado (antes te enseña lo que se va a mandar)">📤 Enviar justificante pago parcial</button>` : ''}
+         <button class="btn" data-tl-pdf="${r.id}">📄 PDF</button>
+         ${parcial ? '' : `<button class="btn" data-tl-wa="${r.id}">📨 Enviar</button>`}`
+      : `${r.fecha_justificante ? '' : `<button class="btn enviar-parcial ancho-completo" data-tl-justificante="${r.id}" title="Dar el justificante de pago: en papel o por WhatsApp">📤 Justificante</button>`}
+         <button class="btn" data-tl-pdf="${r.id}">📄 PDF</button>
+         <button class="btn liso" data-tl-pendiente="${r.id}">↩ Pendiente</button>
+         <button class="btn liso estrecho" data-tl-cuenta="${r.id}" title="Corregir efectivo/banco">✎</button>`;
+  return `<article class="tl-ficha fase-${fase}" style="--c:${e(taller?.color || '#8E5BBF')}">
+    <div class="tl-ficha-cab">
+      <span class="tl-avatar">${e(inicialesDe(nombre))}</span>
+      <div class="tl-ficha-quien">
+        <strong>${e(nombre)}</strong>
+        <small>${esSoloTalleres(r) ? '<span class="tl-solo">solo talleres</span> ' : ''}${[r.contacto_nombre && r.contacto_nombre !== nombre ? r.contacto_nombre : '', r.telefono || 'sin teléfono'].filter(Boolean).map(e).join(' · ')}</small>
+      </div>
+      ${fase !== 'cobrado' ? `<button class="tl-icono" data-tl-editar="${r.id}" title="Editar">✎</button>
+        <button class="tl-icono peligro" data-tl-borrar="${r.id}" title="Quitar del taller">✕</button>` : ''}
+    </div>
+    ${conTaller ? `<div>${chipTaller(r.taller_id)}</div>` : ''}
+    <div class="tl-ficha-datos">
+      <div class="tl-ficha-fechas">
+        ${normalizarTramos(r.tramos).map(t => `<span>📅 ${e(textoDelAl(t))}</span>`).join('')}
+        <small>${textoSemanas(semanas)}</small>
+      </div>
+      <div class="tl-ficha-precio"><b>${euros(r.importe)}</b>${Number(r.descuento) > 0 ? `<small>${euros(r.precio)} − ${euros(r.descuento)} dto.</small>` : ''}</div>
+    </div>
+    <ol class="tl-pasos">${pasos}</ol>
+    ${chipsEstadoTaller(r)}
+    ${nota ? `<p class="tl-nota">${nota}</p>` : ''}
+    <div class="tl-ficha-pie">${acciones}</div>
+  </article>`;
+}
+
+// Vista de control: de un vistazo, recibo · enviado · pagado · justificante de
+// cada uno. En rojo lo que falta (pulsando la casilla se hace desde aquí).
+function tablaControlTaller(lista, conTaller) {
+  const hecho = (texto) => `<span class="tl-celda si">✓ ${texto}</span>`;
+  const falta = (accion, r, texto) => `<button type="button" class="tl-celda no" data-tl-${accion}="${r.id}">✕ ${texto}</button>`;
+  const nada = (motivo) => `<span class="tl-celda nada" title="${motivo}">—</span>`;
+  const fila = (r) => {
+    const s = situacionTaller(r);
+    return `<tr>
+      <td><strong>${e(nombreEnTaller(r))}</strong><br><small>${e(textoTramos(r.tramos))}${r.telefono ? ` · ${e(r.telefono)}` : ''}</small></td>
+      ${conTaller ? `<td>${chipTaller(r.taller_id)}</td>` : ''}
+      <td><strong>${euros(r.importe)}</strong></td>
+      <td>${s.recibo ? `<button type="button" class="tl-celda si" data-tl-pdf="${r.id}" title="Ver el PDF">✓ ${numeroTaller(r)}</button>` : falta('generar', r, 'Generar')}</td>
+      <td>${s.enviado === 'si' ? hecho(diaCorto(r.fecha_envio_whatsapp)) : s.enviado === 'no' ? falta('wa', r, 'Enviar')
+        : nada(s.pagado ? 'Se cobró sin enviar el recibo: ya no hace falta'
+          : s.parcial ? 'Va a plazos: se le manda el justificante de pago parcial' : 'Primero hay que generar el recibo')}</td>
+      <td>${s.pagado ? `<span class="tl-celda ${r.cobro_rapido ? 'rapido' : 'si'}" title="${r.cobro_rapido ? 'Cobro rápido' : 'Cobrado'}">${r.cobro_rapido ? '⚡' : '✓'} ${e(textoCuentasTaller(r).toLowerCase())} · ${diaCorto(r.fecha_pago)}</span>`
+        : s.recibo ? `<div class="tl-celda-cobro">${s.parcial ? `<span class="chip pago-parcial">Quedan ${euros(pendienteDe(r))}</span>` : ''}${botonesCobroTaller(r, 'chico')}</div>`
+          : '<span class="tl-celda no fija">✕ Sin pagar</span>'}</td>
+      <td>${s.parcial
+        ? (s.justificante === 'si' ? hecho('parcial enviado')
+          : `<button type="button" class="btn chico enviar-parcial" data-tl-parcial="${r.id}">📤 Enviar parcial (${r.pagos_sin_avisar})</button>`)
+        : s.justificante === 'si' ? hecho(`${r.justificante_papel ? 'en papel' : 'enviado'} · ${diaCorto(r.fecha_justificante)}`)
+          : s.justificante === 'no' ? falta('justificante', r, 'Dar') : nada('Cuando se cobre')}</td>
+    </tr>`;
+  };
+  return `<div class="tabla-wrap"><table class="tl-control">
+    <thead><tr><th>Alumno / alumna</th>${conTaller ? '<th>Taller</th>' : ''}<th>Importe</th><th>🧾 Recibo</th><th>📨 Enviado</th><th>💰 Pagado</th><th>📤 Justificante</th></tr></thead>
+    <tbody>${lista.map(fila).join('')}</tbody>
+  </table></div>
+  <p class="ayuda">✓ en verde, hecho (⚡ en morado, cobro rápido) · en rojo, lo que falta (pulsa la casilla para hacerlo desde aquí) · en “Pagado” están los botones de cobro · — todavía no toca, o ya no hace falta.</p>`;
+}
+
+function pintarFichasTaller(taller) {
+  const caja = document.getElementById('tl-lista');
+  if (!caja) return;
+  const lista = apuntesFiltrados(taller);
+  if (!lista.length) {
+    const hayAlguno = S.tallerRecibos.some(r => !taller || r.taller_id === taller.id);
+    caja.innerHTML = `<div class="vacio">${hayAlguno ? 'No hay nadie con esos filtros.'
+      : 'Todavía no hay nadie apuntado.<br><small>Empieza con “+ Apuntar alumno”.</small>'}</div>`;
+    return;
+  }
+  caja.innerHTML = estadoTalleres().modo === 'control'
+    ? tablaControlTaller(lista, !taller)
+    : `<div class="tl-fichas">${lista.map(r => fichaDeApunte(r, !taller)).join('')}</div>`;
+  const apunte = (id) => S.tallerRecibos.find(x => x.id === id);
+  const al = (atributo, hacer) => caja.querySelectorAll(`[data-tl-${atributo}]`).forEach(b =>
+    b.onclick = () => hacer(apunte(b.getAttribute(`data-tl-${atributo}`)), b));
+  al('generar', (r, b) => { b.disabled = true; generarReciboDeTaller(r); });
+  al('pdf', async (r) => { try { await abrirPdfTaller(r); } catch (err) { avisar('No se pudo hacer el PDF: ' + err.message, true); } });
+  al('cobrar', cobrarTaller);
+  al('rapido', cobroRapidoTaller);
+  al('incompleto', modalPagoIncompletoTaller);
+  al('parcial', modalConfirmarEnvioParcialTaller);
+  al('cuenta', corregirCuentaTaller);
+  al('wa', (r) => enviarTallerPorWhatsApp(r, 'recibo'));
+  al('justificante', modalJustificanteTaller);
+  al('pendiente', volverAPendienteTaller);
+  al('editar', (r) => modalApuntarTaller({ recibo: r }));
+  al('borrar', borrarReciboTaller);
+}
+
+// ------- acciones
+// Genera el recibo de un apuntado (la base de datos le pone el número T-).
+async function marcarReciboGenerado(r) {
+  const taller = tallerPorId(r.taller_id);
+  const { data, error } = await S.sb.from('taller_recibos')
+    .update({ recibo_generado_en: new Date().toISOString(), recibo_generado_por: S.profesor.id, concepto: conceptoTaller(taller?.nombre || 'Taller', r.tramos) })
+    .eq('id', r.id).is('recibo_generado_en', null).select('id');
+  if (error) return error.message;
+  return data?.length ? null : 'ya tenía su recibo generado';
+}
+
+async function generarReciboDeTaller(r) {
+  const error = await marcarReciboGenerado(r);
+  await cargarTalleres();
+  repintarSiTalleres();
+  if (error) return avisar('No se pudo generar: ' + error, true);
+  modalReciboTallerListo(S.tallerRecibos.find(x => x.id === r.id));
+}
+
+async function generarRecibosQueFaltan(lista) {
+  const cuantos = lista.length === 1 ? 'el recibo que falta' : `los ${lista.length} recibos que faltan, uno por cada apuntado`;
+  if (!(await confirmarAccion(`Se van a generar ${cuantos} (no se envía nada). ¿Continuar?`))) return;
+  // De uno en uno y por nombre, para que la numeración salga ordenada.
+  const fallos = [];
+  for (const r of lista.slice().sort((a, b) => nombreEnTaller(a).localeCompare(nombreEnTaller(b)))) {
+    const error = await marcarReciboGenerado(r);
+    if (error) fallos.push(`${nombreEnTaller(r)}: ${error}`);
+  }
+  await cargarTalleres();
+  repintarSiTalleres();
+  avisar(fallos.length ? `No se pudieron generar ${fallos.length}: ${fallos.join('; ')}` : lista.length === 1 ? 'Recibo generado.' : `${lista.length} recibos generados.`, Boolean(fallos.length));
+}
+
+function modalReciboTallerListo(r) {
+  abrirModal(`
+  <h2>Recibo ${numeroTaller(r)} generado ✓</h2>
+  <p><strong>${e(nombreEnTaller(r))}</strong> — ${e(r.concepto)} — <strong>${euros(r.importe)}</strong></p>
+  <div class="pie-modal columna">
+    <button class="btn primario" id="tl-ok-pdf">📄 Ver el PDF</button>
+    <button class="btn" id="tl-ok-wa">📨 Enviar por WhatsApp</button>
+    <button class="btn cobro-rapido" id="tl-ok-rapido">⚡ Cobro rápido</button>
+    ${Number(r.importe) > 0 ? '<button class="btn pago-incompleto" id="tl-ok-incompleto">Pago incompleto</button>' : ''}
+    <button class="btn liso" id="m-cancelar">Cerrar</button>
+  </div>`);
+  document.getElementById('m-cancelar').onclick = cerrarModal;
+  document.getElementById('tl-ok-pdf').onclick = async () => {
+    try { await abrirPdfTaller(r); } catch (err) { avisar('No se pudo hacer el PDF: ' + err.message, true); }
+  };
+  document.getElementById('tl-ok-wa').onclick = () => enviarTallerPorWhatsApp(r, 'recibo');
+  document.getElementById('tl-ok-rapido').onclick = () => cobroRapidoTaller(r);
+  const incompleto = document.getElementById('tl-ok-incompleto');
+  if (incompleto) incompleto.onclick = () => modalPagoIncompletoTaller(r);
+}
+
+// Cobro completo (normal o rápido). Si iba a plazos, la base de datos anota
+// sola el último pago por lo que faltaba, en la cuenta elegida.
+async function registrarCobroTaller(r, cuenta, rapido) {
+  const { data, error } = await S.sb.from('taller_recibos')
+    .update({ estado: 'pagado', cuenta, fecha_pago: new Date().toISOString(), cobrado_por: S.profesor.id, cobro_rapido: rapido })
+    .eq('id', r.id).eq('estado', 'pendiente').select('id');
+  cerrarModal();
+  if (error) return avisar('Error al cobrar: ' + error.message, true);
+  await Promise.all([cargarTalleres(), cargarFinanzas()]);
+  repintarSiTalleres();
+  if (!data?.length) return avisar('Ese recibo ya estaba cobrado.', true);
+  avisar(rapido ? 'Marcado como cobro rápido.' : 'Marcado como cobrado.');
+}
+
+function textoDeCobroTaller(r) {
+  const parcial = parcialDeTaller(r);
+  return `el recibo ${numeroTaller(r)} de <strong>${e(nombreEnTaller(r))}</strong> (${euros(r.importe)}, ${e(r.concepto)})?${parcial
+    ? ` Ya llevan ${euros(parcial)}: ahora se anota solo lo que faltaba, <strong>${euros(pendienteDe(r))}</strong>.` : ''}`;
+}
+
+function cobrarTaller(r) {
+  modalElegirCuentaCobro('Marcar como cobrado',
+    `¿Cómo se ha cobrado ${textoDeCobroTaller(r)} Entra en Ingresos y gastos, en “Talleres”, con la fecha de hoy.`,
+    (cuenta) => registrarCobroTaller(r, cuenta, false));
+}
+
+function cobroRapidoTaller(r) {
+  modalCobroRapido(`¿Cómo se ha cobrado en persona ${textoDeCobroTaller(r)}`,
+    (cuenta) => registrarCobroTaller(r, cuenta, true),
+    'su justificante de pago queda pendiente de darle (WhatsApp o papel), en “sin justificante”');
+}
+
+// Pago incompleto: cada abono con su cuenta, a Ingresos y gastos al momento.
+async function modalPagoIncompletoTaller(r) {
+  const pagos = await pagosDeTaller(r.id);
+  if (!pagos) return avisar('No se pudieron cargar los pagos de este recibo.', true);
+  const total = Number(r.importe);
+  const pagado = pagos.reduce((s, p) => s + enCentimos(p.importe), 0) / 100;
+  const resto = (enCentimos(total) - enCentimos(pagado)) / 100;
+  const sinEnviar = pagos.filter(p => !p.justificante_enviado_en);
+  const completarCon = !r.fecha_envio_whatsapp && !pagos.length ? '⚡ Cobro rápido' : '✓ Cobrado';
+  abrirModal(`
+  <h2>Pago incompleto — ${e(nombreEnTaller(r))}</h2>
+  <p class="ayuda">Apunta cada abono por separado: el importe de <strong>este</strong> pago, no el total. Se suma a
+  Ingresos y gastos, en “Talleres”, con la cuenta y la fecha de hoy. El recibo sigue pendiente hasta que se
+  complete con "${completarCon}"; el justificante se manda después con "Enviar justificante pago parcial".</p>
+  <div class="resumen-pagos">
+    <div><small>Total del recibo</small><strong>${euros(total)}</strong></div>
+    <div><small>Pagado hasta ahora</small><strong>${euros(pagado)}</strong></div>
+    <div><small>Quedan</small><strong>${euros(resto)}</strong></div>
+  </div>
+  ${sinEnviar.length
+    ? `<p class="aviso-justificante">⚠ ${sinEnviar.length === 1 ? 'Hay 1 pago' : `Hay ${sinEnviar.length} pagos`} (${euros(sinEnviar.reduce((s, p) => s + Number(p.importe), 0))}) sin justificante enviado — mándalo con "Enviar justificante pago parcial".</p>`
+    : ''}
+  ${pagos.length
+    ? `<h3 class="seccion">Pagos ya registrados</h3><ul class="lista-pagos">${filasPagosRecibo(pagos, true)}</ul>`
+    : '<p class="ayuda">Todavía no hay ningún pago registrado en este recibo.</p>'}
+  <label>Importe de este pago (€)<input id="pi-importe" type="number" min="0.01" step="5" placeholder="0"></label>
+  <p class="ayuda" id="pi-pendiente"></p>
+  <p class="ayuda" style="margin:14px 0 4px">¿Cómo han pagado?</p>
+  <div class="cuenta-opciones" id="pi-cuenta-nueva">
+    <button type="button" class="cuenta-opcion activa" data-cuenta="efectivo">💶 Efectivo</button>
+    <button type="button" class="cuenta-opcion" data-cuenta="banco">🏦 Banco</button>
+  </div>
+  <div class="pie-modal grande">
+    <button class="btn liso" id="m-cancelar">Cancelar</button>
+    <button class="btn primario" id="pi-guardar">Guardar</button>
+  </div>
+  <p id="m-msg" class="error"></p>`);
+  document.getElementById('m-cancelar').onclick = cerrarModal;
+
+  let cuenta = 'efectivo';
+  document.querySelectorAll('#pi-cuenta-nueva .cuenta-opcion').forEach(b => b.onclick = () => {
+    cuenta = b.dataset.cuenta;
+    document.querySelectorAll('#pi-cuenta-nueva .cuenta-opcion').forEach(o => o.classList.toggle('activa', o === b));
+  });
+  const $importe = document.getElementById('pi-importe');
+  $importe.oninput = () => {
+    const n = Number($importe.value) || 0;
+    const quedaria = (enCentimos(resto) - enCentimos(n)) / 100;
+    document.getElementById('pi-pendiente').textContent = n <= 0 ? ''
+      : quedaria <= 0 ? `Con esto ya estaría todo pagado (${euros(total)}): usa "${completarCon}" en vez de "Pago incompleto".`
+        : `Con este pago llevarán ${euros((enCentimos(pagado) + enCentimos(n)) / 100)} de ${euros(total)}. Quedarán ${euros(quedaria)} por pagar.`;
+  };
+
+  document.getElementById('pi-guardar').onclick = async () => {
+    const importe = enCentimos($importe.value) / 100;
+    const msg = document.getElementById('m-msg');
+    if (!importe || importe <= 0) { msg.textContent = 'Pon el importe de este pago (mayor que 0).'; return; }
+    if (enCentimos(importe) >= enCentimos(resto)) { msg.textContent = `Con este pago ya llegarían al total del recibo (${euros(total)}) — si han pagado todo, usa "${completarCon}".`; return; }
+    const boton = document.getElementById('pi-guardar');
+    boton.disabled = true;
+    const { error } = await S.sb.from('taller_pagos').insert({ taller_recibo_id: r.id, importe, cuenta, creado_por: S.profesor.id });
+    if (error) { boton.disabled = false; msg.textContent = 'Error: ' + error.message; return; }
+    await Promise.all([cargarTalleres(), cargarFinanzas()]);
+    cerrarModal();
+    repintarSiTalleres();
+    const lleva = (enCentimos(pagado) + enCentimos(importe)) / 100;
+    avisar(`Pago de ${euros(importe)} registrado. Llevan ${euros(lleva)} de ${euros(total)} (quedan ${euros((enCentimos(total) - enCentimos(lleva)) / 100)}).`);
+  };
+
+  // Quitar un pago anotado por error: también sale de Ingresos y gastos.
+  document.querySelectorAll('[data-quitar-pago]').forEach(b => b.onclick = async () => {
+    const p = pagos.find(x => x.id === b.dataset.quitarPago);
+    if (!p) return;
+    if (!(await confirmarAccion(`¿Quitar el pago de ${euros(p.importe)} (${etiquetaCuenta(p.cuenta)}, ${fmtFecha(String(p.fecha).slice(0, 10))})? También se resta de Ingresos y gastos.`))) return;
+    const { error } = await S.sb.from('taller_pagos').delete().eq('id', p.id);
+    if (error) return avisar('Error: ' + error.message, true);
+    await Promise.all([cargarTalleres(), cargarFinanzas()]);
+    repintarSiTalleres();
+    const fresco = S.tallerRecibos.find(x => x.id === r.id);
+    if (fresco) modalPagoIncompletoTaller(fresco); else cerrarModal();
+    avisar('Pago quitado.');
+  });
+}
+
+// Justificante de pago parcial: primero se enseña lo que se va a mandar.
+async function modalConfirmarEnvioParcialTaller(r) {
+  const pagos = await pagosDeTaller(r.id);
+  if (!pagos) return avisar('No se pudieron cargar los pagos de este recibo.', true);
+  const pagado = parcialDeTaller(r);
+  const envio = resumenJustificanteParcial(pagos, r.importe_parcial);
+  const valido = Boolean(telefonoWa(r.telefono));
+  const destinatario = r.contacto_nombre || nombreEnTaller(r);
+  const frase = fraseWhatsAppTaller('parcial', primerNombre(destinatario),
+    datoWhatsAppTaller('parcial', tallerPorId(r.taller_id)?.nombre || 'Taller', r.tramos), formatoImporte(pendienteDe(r)));
+  abrirModal(`
+  <h2>Enviar justificante de pago parcial</h2>
+  <p class="ayuda">Revisa lo que se va a mandar. No se envía nada hasta que pulses "Enviar ahora".</p>
+  <div class="caja-envio">
+    <p><strong>Para:</strong> ${e(destinatario)} · ${e(r.telefono || 'sin teléfono')}</p>
+    <p><strong>Recibo:</strong> ${numeroTaller(r)} · ${e(nombreEnTaller(r))} — ${e(r.concepto)} (${euros(r.importe)})</p>
+    <h3 class="seccion">Pagos registrados</h3>
+    <ul class="lista-pagos">${filasPagosRecibo(pagos, false)}</ul>
+    <p class="linea-total">Pagado hasta ahora: <strong>${euros(pagado)}</strong> de ${euros(r.importe)} · Quedan <strong>${euros(pendienteDe(r))}</strong></p>
+    <p class="ayuda">Al enviarlo, los pagos con "⚠ Justificante sin enviar" quedan marcados como "justificante enviado".</p>
+  </div>
+  <div class="caja-envio">
+    <h3 class="seccion">Lo que recibirá</h3>
+    <p>📱 <strong>WhatsApp</strong> (plantilla pagado_parcial), que empieza así: “${e(frase)}”</p>
+    <p>📄 <strong>PDF adjunto</strong>: en "La cantidad de:" ${envio.n > 1
+      ? `la suma de los ${envio.n} pagos que aún no se habían avisado (<strong>${formatoImporte(envio.importe)}€</strong>)`
+      : `lo pagado en ese momento (<strong>${envio.importe != null ? formatoImporte(envio.importe) : '—'}€</strong>)`}; en el total ${formatoImporte(pagado)}/${formatoImporte(r.importe)}€ y el sello PAGO PARCIAL.</p>
+  </div>
+  ${valido ? '' : '<p class="error">No hay un teléfono válido para WhatsApp: corrígelo con ✎ en la ficha del taller antes de enviar.</p>'}
+  <div class="pie-modal grande">
+    <button class="btn liso" id="m-cancelar">Cancelar</button>
+    <button class="btn primario" id="ep-enviar" ${valido && pagado > 0 ? '' : 'disabled'}>📤 Enviar ahora</button>
+  </div>`);
+  document.getElementById('m-cancelar').onclick = cerrarModal;
+  document.getElementById('ep-enviar').onclick = async () => {
+    const boton = document.getElementById('ep-enviar');
+    boton.disabled = true; boton.textContent = 'Enviando…';
+    const res = await mandarTallerPorWhatsApp(r, 'parcial');
+    cerrarModal();
+    await cargarTalleres();
+    repintarSiTalleres();
+    if (!res.ok) return avisar('No se pudo avisar por WhatsApp: ' + res.error, true);
+    if (res.errorMarca) return avisar('Justificante enviado, pero no se pudieron marcar los pagos como avisados: ' + res.errorMarca, true);
+    avisar(res.simulado
+      ? 'WhatsApp aún no está configurado: ha sido una simulación, no se ha enviado nada real.'
+      : 'Justificante de pago parcial enviado.');
+  };
+}
+
+// Corregir efectivo/banco de algo ya cobrado (no cambia fechas).
+function corregirCuentaTaller(r) {
+  const pagos = pagosGuardadosTaller(r.id);
+  if (!pagos.length) {
+    return modalElegirCuentaCobro('Corregir cuenta de cobro',
+      `¿En qué cuenta se cobró de verdad el recibo ${numeroTaller(r)} de ${e(nombreEnTaller(r))} (${euros(r.importe)})? Esto solo corrige en qué cuenta se contabiliza — no cambia el estado ni la fecha de cobro.`,
+      async (cuenta) => {
+        const { error } = await S.sb.from('taller_recibos').update({ cuenta }).eq('id', r.id);
+        cerrarModal();
+        if (error) return avisar('Error: ' + error.message, true);
+        await Promise.all([cargarTalleres(), cargarFinanzas()]);
+        repintarSiTalleres();
+        avisar('Cuenta corregida.');
+      });
+  }
+  const elegidas = new Map(pagos.map(p => [p.id, p.cuenta]));
+  abrirModal(`
+  <h2>Corregir cuentas — ${e(nombreEnTaller(r))}</h2>
+  <p class="ayuda">Este recibo (${euros(r.importe)}, ${e(r.concepto)}) se cobró en varios pagos.
+  Elige en qué cuenta entró cada uno: se corrige también en Ingresos y gastos.</p>
+  <ul class="lista-pagos">
+    ${pagos.map(p => `<li class="fila-pago" data-pago="${p.id}">
+      <span><strong>${euros(p.importe)}</strong> · ${fmtFecha(String(p.fecha).slice(0, 10))}</span>
+      <span class="cuenta-opciones compacta">
+        <button type="button" class="cuenta-opcion ${p.cuenta === 'efectivo' ? 'activa' : ''}" data-cuenta="efectivo">💶 Efectivo</button>
+        <button type="button" class="cuenta-opcion ${p.cuenta === 'banco' ? 'activa' : ''}" data-cuenta="banco">🏦 Banco</button>
+      </span>
+    </li>`).join('')}
+  </ul>
+  <div class="pie-modal">
+    <button class="btn liso" id="m-cancelar">Cancelar</button>
+    <button class="btn primario" id="cc-guardar">Guardar</button>
+  </div>`);
+  document.getElementById('m-cancelar').onclick = cerrarModal;
+  document.querySelectorAll('[data-pago] .cuenta-opcion').forEach(b => b.onclick = () => {
+    const fila = b.closest('[data-pago]');
+    elegidas.set(fila.dataset.pago, b.dataset.cuenta);
+    fila.querySelectorAll('.cuenta-opcion').forEach(o => o.classList.toggle('activa', o === b));
+  });
+  document.getElementById('cc-guardar').onclick = async () => {
+    const cambiados = pagos.filter(p => elegidas.get(p.id) !== p.cuenta);
+    if (!cambiados.length) return cerrarModal();
+    for (const p of cambiados) {
+      // (la base de datos corrige a la vez su ingreso)
+      const { error } = await S.sb.from('taller_pagos').update({ cuenta: elegidas.get(p.id) }).eq('id', p.id);
+      if (error) { cerrarModal(); return avisar('Error: ' + error.message, true); }
+    }
+    await S.sb.from('taller_recibos').update({ cuenta: elegidas.get(pagos[pagos.length - 1].id) }).eq('id', r.id);
+    cerrarModal();
+    await Promise.all([cargarTalleres(), cargarFinanzas()]);
+    repintarSiTalleres();
+    avisar('Cuentas corregidas.');
+  };
+}
+
+async function volverAPendienteTaller(r) {
+  if (!(await confirmarAccion(`¿Estás segura de que quieres volver a dejar PENDIENTE el recibo ${numeroTaller(r)} de ${nombreEnTaller(r)} (${formatoImporte(Number(r.importe))}€)? Se quita de Ingresos y gastos, también los pagos parciales que tuviera anotados.`))) return;
+  // (la base de datos borra los pagos y sus ingresos en el mismo paso)
+  const { error } = await S.sb.from('taller_recibos').update({
+    estado: 'pendiente', cuenta: null, fecha_pago: null, cobrado_por: null, cobro_rapido: false, importe_parcial: null,
+    fecha_justificante: null, justificante_por: null, justificante_papel: false
+  }).eq('id', r.id);
+  if (error) return avisar('Error: ' + error.message, true);
+  registrarActividad('recibo_pendiente', { alumnoId: r.alumno_id, importe: Number(r.importe), detalle: `${numeroTaller(r)} · ${nombreEnTaller(r)} · ${r.concepto}` });
+  await Promise.all([cargarTalleres(), cargarFinanzas()]);
+  repintarSiTalleres();
+  avisar('Recibo devuelto a pendiente.');
+}
+
+async function borrarReciboTaller(r) {
+  if (r.estado === 'pagado') return avisar('Está cobrado: primero ponlo en “↩ Pendiente”.', true);
+  if (parcialDeTaller(r)) return avisar('Tiene pagos anotados: quítalos antes en “Pago incompleto”.', true);
+  const numero = numeroTaller(r);
+  if (!(await confirmarAccion(`¿Quitar a ${nombreEnTaller(r)} de "${tallerPorId(r.taller_id)?.nombre || 'este taller'}"?${numero ? ` También se borra su recibo ${numero}.` : ''} No se puede deshacer.`))) return;
+  const { error } = await S.sb.from('taller_recibos').delete().eq('id', r.id).eq('estado', 'pendiente');
+  if (error) return avisar('Error al quitar: ' + error.message, true);
+  if (numero) registrarActividad('recibo_eliminado', { alumnoId: r.alumno_id, importe: Number(r.importe), detalle: `${numero} · ${nombreEnTaller(r)} · ${r.concepto}` });
+  await cargarTalleres();
+  repintarSiTalleres();
+  avisar('Quitado del taller.');
+}
+
+function modalJustificanteTaller(r) {
+  abrirModal(`
+  <h2>Justificante de pago — ${e(nombreEnTaller(r))}</h2>
+  <p class="ayuda">${numeroTaller(r)} · ${e(r.concepto)} · <strong>${euros(r.importe)}</strong>. ¿Cómo se lo das?</p>
+  <div class="pie-modal columna">
+    <button class="btn primario" id="tl-jp-papel">📄 Papel</button>
+    <button class="btn primario" id="tl-jp-wa">💬 Enviar por WhatsApp</button>
+    <button class="btn liso" id="m-cancelar">Cancelar</button>
+  </div>
+  <p id="m-msg" class="error"></p>`);
+  document.getElementById('m-cancelar').onclick = cerrarModal;
+  document.getElementById('tl-jp-wa').onclick = () => enviarTallerPorWhatsApp(r, 'pago');
+  document.getElementById('tl-jp-papel').onclick = async () => {
+    try { await abrirPdfTaller(r); }
+    catch (err) { document.getElementById('m-msg').textContent = 'No se pudo abrir el PDF para imprimirlo: ' + err.message; return; }
+    const { error } = await S.sb.from('taller_recibos')
+      .update({ fecha_justificante: new Date().toISOString(), justificante_por: S.profesor.id, justificante_papel: true }).eq('id', r.id);
+    if (error) { document.getElementById('m-msg').textContent = 'Se abrió el PDF pero no se pudo marcar como dado: ' + error.message; return; }
+    cerrarModal();
+    await cargarTalleres();
+    repintarSiTalleres();
+    avisar('Justificante marcado como dado en papel.');
+  };
+}
+
+// ------- crear / editar un taller
+function modalTipoTaller(taller, alGuardar) {
+  const usados = taller ? S.tallerRecibos.filter(r => r.taller_id === taller.id).length : 0;
+  let color = taller?.color || COLORES_TALLER[S.talleres.length % COLORES_TALLER.length];
+  let fechas = fechasDelTaller(taller) ? [fechasDelTaller(taller)] : [];
+  abrirModal(`
+  <h2>${taller ? 'Editar taller' : 'Nuevo taller'}</h2>
+  <label>Nombre del taller *<input id="tt-nombre" value="${e(taller?.nombre || '')}" maxlength="60"></label>
+  <label>Color</label>
+  <div class="colores" id="tt-colores">${COLORES_TALLER.map(c => `<button type="button" class="color-swatch ${c === color ? 'elegido' : ''}" data-tt-color="${c}" style="background:${c}"></button>`).join('')}</div>
+  <h3 class="seccion">¿De qué día a qué día es? <small>(se puede dejar sin poner)</small></h3>
+  <div id="tt-calendario"></div>
+  ${taller ? `<label class="check-inline" style="margin-top:10px"><input type="checkbox" id="tt-archivado" ${taller.archivado ? 'checked' : ''}> Archivado (ya no sale al apuntar; lo apuntado se conserva)</label>` : ''}
+  <div class="pie-modal">
+    ${taller && !usados ? '<button class="btn liso peligro" id="tt-borrar">Borrar taller</button><span class="flex1"></span>' : ''}
+    <button class="btn liso" id="m-cancelar">Cancelar</button>
+    <button class="btn primario" id="tt-guardar">Guardar</button>
+  </div>
+  <p id="m-msg" class="error"></p>`);
+  document.querySelector('#modal-raiz .modal').classList.add('ancho');
+  const calendario = montarCalendario(document.getElementById('tt-calendario'), { tramos: fechas, varios: false, alCambiar: (t) => { fechas = t; } });
+  document.getElementById('m-cancelar').onclick = cerrarModal;
+  document.querySelectorAll('[data-tt-color]').forEach(b => b.onclick = () => {
+    color = b.dataset.ttColor;
+    document.querySelectorAll('[data-tt-color]').forEach(x => x.classList.toggle('elegido', x === b));
+  });
+  const borrar = document.getElementById('tt-borrar');
+  if (borrar) borrar.onclick = async () => {
+    if (!(await confirmarAccion(`¿Borrar el taller "${taller.nombre}"? No tiene a nadie apuntado.`))) return;
+    const { error } = await S.sb.from('talleres').delete().eq('id', taller.id);
+    if (error) return avisar('Error: ' + error.message, true);
+    cerrarModal();
+    await cargarTalleres();
+    irATalleres('tarjetas');
+  };
+  document.getElementById('tt-guardar').onclick = async () => {
+    const nombre = document.getElementById('tt-nombre').value.trim();
+    const msg = document.getElementById('m-msg');
+    if (!nombre) { msg.textContent = 'Pon el nombre del taller.'; return; }
+    if (calendario.aMedias()) { msg.textContent = 'En el calendario falta pulsar el último día (si es un solo día, púlsalo otra vez).'; return; }
+    const fila = {
+      nombre, color, fecha_desde: fechas[0]?.desde || null, fecha_hasta: fechas[0]?.hasta || null,
+      ...(taller ? { archivado: document.getElementById('tt-archivado').checked } : {})
+    };
+    const res = taller
+      ? await S.sb.from('talleres').update(fila).eq('id', taller.id).select('id').single()
+      : await S.sb.from('talleres').insert(fila).select('id').single();
+    if (res.error) {
+      msg.textContent = res.error.code === '23505' ? 'Ya hay un taller con ese nombre.' : 'Error: ' + res.error.message;
+      return;
+    }
+    cerrarModal();
+    await cargarTalleres();
+    repintarSiTalleres();
+    avisar(taller ? 'Taller actualizado.' : 'Taller creado.');
+    if (alGuardar) alGuardar(res.data.id);
+  };
+}
+
+// ------- apuntar a un alumno (o editar un apunte sin cobrar). NO genera el recibo.
+function modalApuntarTaller({ recibo = null, tallerId = '', externo = null, estado = null } = {}) {
+  const activos = S.talleres.filter(t => !t.archivado || t.id === recibo?.taller_id);
+  if (!activos.length) {
+    // Sin ningún taller todavía: primero se crea uno.
+    return modalTipoTaller(null, (id) => modalApuntarTaller({ tallerId: id, externo }));
+  }
+  const tallerInicial = recibo?.taller_id || (activos.some(t => t.id === tallerId) ? tallerId : activos[0].id);
+  const diasDe = (id) => (fechasDelTaller(tallerPorId(id)) ? [fechasDelTaller(tallerPorId(id))] : []);
+  // Lo escrito en el formulario (se conserva si se sale a crear un taller).
+  const F = estado || {
+    tallerId: tallerInicial,
+    tipo: externo || recibo?.taller_alumno_id ? 'externo' : 'academia',
+    alumnoId: recibo?.alumno_id || '',
+    externoId: externo?.id || recibo?.taller_alumno_id || '',
+    busqueda: '',
+    nuevoNombre: '',
+    nuevoTutor: externo?.tutor_nombre || '',
+    // Al apuntar se proponen todos los días del taller (si los tiene puestos).
+    tramos: recibo ? normalizarTramos(recibo.tramos) : diasDe(tallerInicial),
+    fechasTocadas: Boolean(recibo),
+    precio: recibo ? eurosParaCampo(Number(recibo.precio)) : '',
+    descuento: recibo && Number(recibo.descuento) ? eurosParaCampo(Number(recibo.descuento)) : '',
+    contacto: recibo?.contacto_nombre || externo?.tutor_nombre || '',
+    telefono: recibo?.telefono || externo?.telefono || ''
+  };
+
+  abrirModal(`
+  <h2>${recibo ? `Editar — ${e(nombreEnTaller(recibo))}` : 'Apuntar a un taller'}</h2>
+  ${recibo?.referencia != null ? `<p class="ayuda">Ya tiene el recibo ${numeroTaller(recibo)}: al guardar, el PDF saldrá con los datos nuevos y el mismo número.${recibo.fecha_envio_whatsapp ? ' <strong>Ya se le envió</strong>: habrá que mandárselo otra vez.' : ''}</p>` : ''}
+  ${recibo && parcialDeTaller(recibo) ? `<p class="aviso-justificante">Ya tiene ${euros(parcialDeTaller(recibo))} pagados: el total nuevo tiene que ser mayor que eso. Si hay que corregir un pago, quítalo en "Pago incompleto".</p>` : ''}
+  <h3 class="seccion">1 · Taller</h3>
+  <div class="tl-fila">
+    <select id="ap-taller">${activos.map(t => `<option value="${t.id}" ${t.id === F.tallerId ? 'selected' : ''}>${e(t.nombre)}</option>`).join('')}</select>
+    <button class="btn chico" id="ap-crear-taller" type="button">+ Crear otro taller</button>
+  </div>
+
+  ${recibo ? '' : `<h3 class="seccion">2 · ¿Quién?</h3>
+  <div class="segmentos">
+    <button type="button" class="seg" data-ap-tipo="academia">Alumno de la academia</button>
+    <button type="button" class="seg" data-ap-tipo="externo">Solo va a talleres</button>
+  </div>
+  <div id="ap-quien"></div>`}
+
+  <h3 class="seccion">${recibo ? '2' : '3'} · ¿Qué días va?</h3>
+  <div id="ap-todo-taller"></div>
+  <div id="ap-calendario"></div>
+  <p class="tl-resumen-dias" id="ap-dias-resumen"></p>
+
+  <h3 class="seccion">${recibo ? '3' : '4'} · Precio</h3>
+  <div class="tl-precio">
+    <label>Precio (€) *<input id="ap-precio" inputmode="decimal" value="${e(F.precio)}"></label>
+    <label>Descuento (€)<input id="ap-descuento" inputmode="decimal" value="${e(F.descuento)}"></label>
+    <div class="tl-total"><span>Total</span><b id="ap-total">—</b></div>
+  </div>
+
+  <h3 class="seccion">${recibo ? '4' : '5'} · A quién se le manda</h3>
+  <div class="grid2">
+    <label>Nombre de contacto<input id="ap-contacto" value="${e(F.contacto)}" placeholder="padre, madre o tutor"></label>
+    <label>Teléfono / WhatsApp<input id="ap-telefono" inputmode="tel" value="${e(F.telefono)}"></label>
+  </div>
+  <p class="tl-concepto" id="ap-concepto"></p>
+
+  <div class="pie-modal">
+    <button class="btn liso" id="m-cancelar">Cancelar</button>
+    <button class="btn primario" id="ap-guardar">${recibo ? 'Guardar cambios' : 'Apuntar'}</button>
+  </div>
+  <p id="m-msg" class="error"></p>`);
+  document.querySelector('#modal-raiz .modal').classList.add('ancho');
+
+  const $ = (id) => document.getElementById(id);
+  const msg = (t) => { $('m-msg').textContent = t; };
+  let calendario = null;
+
+  const pintarResumenDias = () => {
+    const t = tallerPorId($('ap-taller').value);
+    const hay = F.tramos.length;
+    $('ap-dias-resumen').textContent = hay ? `${textoSemanas(semanasDeTramos(F.tramos).length)} · ${mesesDeTramos(F.tramos)}` : '';
+    $('ap-concepto').innerHTML = hay && t
+      ? `Cuando generes su recibo pondrá: <strong>${e(conceptoTaller(t.nombre, F.tramos))}</strong>` : '';
+  };
+  // A quién se está apuntando (si ya se ha elegido) y qué días tiene ya cogidos
+  // en el taller elegido: esos no se pueden repetir.
+  const quienEs = () => (recibo
+    ? { alumnoId: recibo.alumno_id, tallerAlumnoId: recibo.taller_alumno_id }
+    : F.tipo === 'academia' ? { alumnoId: F.alumnoId || null } : { tallerAlumnoId: F.externoId || null });
+  const ocupadosDe = (quien) => diasOcupados(S.tallerRecibos, { tallerId: $('ap-taller').value, ...quien, exceptoId: recibo?.id });
+  // El calendario, con las fechas del taller sombreadas de fondo.
+  const ponerCalendario = () => {
+    const todo = fechasDelTaller(tallerPorId($('ap-taller').value));
+    const ocupados = ocupadosDe(quienEs());
+    // Mientras no se toquen las fechas, se proponen los días libres del taller.
+    F.tramos = restarTramos(F.fechasTocadas ? F.tramos : diasDe($('ap-taller').value), ocupados);
+    const libres = todo ? restarTramos([todo], ocupados) : [];
+    $('ap-todo-taller').innerHTML = [
+      ocupados.length ? `<p class="tl-ocupado">🚫 Ya está apuntado a este taller: <strong>${e(textoTramos(ocupados))}</strong>. Esos días salen rayados y no se pueden repetir.${todo && !libres.length ? ' <strong>Ya tiene todos los días del taller.</strong>' : ''}</p>` : '',
+      libres.length ? `<button type="button" class="btn chico" id="ap-todo">${ocupados.length ? '✓ Va todos los días que le quedan' : `✓ Va todo el taller (${e(textoDelAl(todo).toLowerCase())})`}</button>` : ''
+    ].join('');
+    calendario = montarCalendario($('ap-calendario'), {
+      tramos: F.tramos, varios: true, sombra: todo, ocupados,
+      alCambiar: (t) => { F.tramos = t; F.fechasTocadas = true; pintarResumenDias(); }
+    });
+    if (libres.length) $('ap-todo').onclick = () => calendario.poner(libres);
+    pintarResumenDias();
+  };
+  const pintarTotal = () => {
+    const c = calcularImporte(F.precio, F.descuento);
+    $('ap-total').textContent = c.error ? '—' : euros(c.importe);
+  };
+
+  const ponerContacto = (nombre, telefono) => {
+    F.contacto = nombre || ''; F.telefono = telefono || '';
+    $('ap-contacto').value = F.contacto; $('ap-telefono').value = F.telefono;
+  };
+  const pintarQuien = () => {
+    const caja = $('ap-quien');
+    if (!caja) return;
+    document.querySelectorAll('[data-ap-tipo]').forEach(b => b.classList.toggle('activo', b.dataset.apTipo === F.tipo));
+    if (F.tipo === 'academia') {
+      const elegido = S.alumnos.find(a => a.id === F.alumnoId);
+      if (elegido) {
+        caja.innerHTML = `<div class="tl-elegido">🎒 <strong>${e(elegido.nombre)}</strong> <span class="flex1"></span><button type="button" class="btn chico liso" id="ap-cambiar">Cambiar</button></div>`;
+        $('ap-cambiar').onclick = () => { F.alumnoId = ''; ponerContacto('', ''); pintarQuien(); ponerCalendario(); };
+        return;
+      }
+      caja.innerHTML = `<input id="ap-busca" type="search" placeholder="Escribe el nombre del alumno…" value="${e(F.busqueda)}"><div class="tl-resultados" id="ap-resultados"></div>`;
+      const pintarResultados = () => {
+        const q = apellidosNormalizados(F.busqueda || '');
+        const res = S.alumnos.filter(a => a.estado === 'activo' && (!q || apellidosNormalizados(a.nombre).includes(q))).slice(0, 8);
+        $('ap-resultados').innerHTML = res.map(a => {
+          const ya = ocupadosDe({ alumnoId: a.id });
+          return `<button type="button" data-ap-alumno="${a.id}">${e(a.nombre)}${ya.length ? `<small class="tl-ya">ya apuntado: ${e(textoTramos(ya))}</small>` : ''}</button>`;
+        }).join('')
+          || '<p class="ayuda">No hay ningún alumno con ese nombre. Si solo va a talleres, usa la otra pestaña.</p>';
+        $('ap-resultados').querySelectorAll('[data-ap-alumno]').forEach(b => b.onclick = () => {
+          const a = S.alumnos.find(x => x.id === b.dataset.apAlumno);
+          F.alumnoId = a.id;
+          const c = contactoDeAlumnoAcademia(a);
+          ponerContacto(c.nombre, c.telefono);
+          pintarQuien();
+          ponerCalendario();
+        });
+      };
+      $('ap-busca').oninput = (ev) => { F.busqueda = ev.target.value; pintarResultados(); };
+      pintarResultados();
+    } else {
+      const lista = S.tallerAlumnos.slice().sort((a, b) => a.nombre.localeCompare(b.nombre));
+      caja.innerHTML = `
+        <select id="ap-externo">
+          <option value="">➕ Nuevo alumno o alumna de talleres</option>
+          ${lista.map(x => `<option value="${x.id}" ${x.id === F.externoId ? 'selected' : ''}>${e(x.nombre)}${x.tutor_nombre ? ` (${e(x.tutor_nombre)})` : ''}${ocupadosDe({ tallerAlumnoId: x.id }).length ? ' · ya apuntado a este taller' : ''}</option>`).join('')}
+        </select>
+        ${F.externoId ? '' : `<div class="grid2">
+          <label>Nombre y apellidos del alumno o alumna *<input id="ap-nuevo-nombre" value="${e(F.nuevoNombre)}"></label>
+          <label>Padre / madre / tutor<input id="ap-nuevo-tutor" value="${e(F.nuevoTutor)}"></label>
+        </div><p class="ayuda">Se guarda solo en Talleres: no cuenta como alumno de la academia. Su teléfono va en el apartado de abajo.</p>`}`;
+      $('ap-externo').onchange = (ev) => {
+        F.externoId = ev.target.value;
+        const x = S.tallerAlumnos.find(y => y.id === F.externoId);
+        ponerContacto(x?.tutor_nombre || '', x?.telefono || '');
+        F.nuevoNombre = ''; F.nuevoTutor = '';
+        pintarQuien();
+        ponerCalendario();
+      };
+      const nn = $('ap-nuevo-nombre');
+      if (nn) nn.oninput = () => { F.nuevoNombre = nn.value; };
+      const nt = $('ap-nuevo-tutor');
+      if (nt) nt.oninput = () => {
+        // El tutor es, normalmente, a quien se le escribe.
+        if (!F.contacto || F.contacto === F.nuevoTutor) { F.contacto = nt.value; $('ap-contacto').value = nt.value; }
+        F.nuevoTutor = nt.value;
+      };
+    }
+  };
+
+  document.querySelectorAll('[data-ap-tipo]').forEach(b => b.onclick = () => {
+    if (F.tipo === b.dataset.apTipo) return;
+    F.tipo = b.dataset.apTipo;
+    F.alumnoId = ''; F.externoId = '';
+    ponerContacto('', '');
+    pintarQuien();
+    ponerCalendario();
+  });
+  $('ap-taller').onchange = () => {
+    F.tallerId = $('ap-taller').value;
+    pintarQuien(); // quién está ya apuntado depende del taller
+    ponerCalendario();
+  };
+  $('ap-crear-taller').onclick = () => modalTipoTaller(null, (id) => {
+    F.tallerId = id;
+    if (!F.fechasTocadas) F.tramos = diasDe(id);
+    modalApuntarTaller({ recibo, estado: F });
+  });
+  $('ap-precio').oninput = () => { F.precio = $('ap-precio').value; pintarTotal(); };
+  $('ap-descuento').oninput = () => { F.descuento = $('ap-descuento').value; pintarTotal(); };
+  $('ap-contacto').oninput = () => { F.contacto = $('ap-contacto').value; };
+  $('ap-telefono').oninput = () => { F.telefono = $('ap-telefono').value; };
+  $('m-cancelar').onclick = cerrarModal;
+
+  pintarQuien();
+  ponerCalendario();
+  pintarTotal();
+
+  $('ap-guardar').onclick = async () => {
+    const taller = tallerPorId($('ap-taller').value);
+    if (!taller) return msg('Elige el taller.');
+    const alumno = F.tipo === 'academia' ? S.alumnos.find(a => a.id === (recibo ? recibo.alumno_id : F.alumnoId)) : null;
+    const externoElegido = F.tipo === 'externo' ? S.tallerAlumnos.find(x => x.id === F.externoId) : null;
+    if (!recibo) {
+      if (F.tipo === 'academia' && !alumno) return msg('Elige el alumno (o usa "Solo va a talleres").');
+      if (F.tipo === 'externo' && !externoElegido && !F.nuevoNombre.trim()) return msg('Escribe el nombre del alumno o la alumna.');
+    }
+    if (calendario.aMedias()) return msg('En el calendario falta pulsar el último día (si es un solo día, púlsalo otra vez).');
+    const tramos = normalizarTramos(F.tramos);
+    if (!tramos.length) {
+      return msg(ocupadosDe(quienEs()).length
+        ? `No se puede: esos días ya los tiene apuntados en "${taller.nombre}". Marca en el calendario otros que tenga libres.`
+        : 'Marca en el calendario qué días va.');
+    }
+    const dinero = calcularImporte(F.precio, F.descuento);
+    if (dinero.error) return msg(dinero.error);
+    const yaPagado = recibo ? parcialDeTaller(recibo) : 0;
+    if (yaPagado && enCentimos(dinero.importe) <= enCentimos(yaPagado)) {
+      return msg(`Ya se han pagado ${euros(yaPagado)}: el total tiene que ser mayor. Si han pagado todo, usa "✓ Cobrado".`);
+    }
+    const telefono = F.telefono.trim();
+    if (telefono && !telefonoWa(telefono) &&
+      !(await confirmarAccion(`El teléfono "${telefono}" no parece válido (deberían ser 9 dígitos): no se le podrá escribir por WhatsApp. ¿Guardar igualmente?`))) return;
+    // El mismo alumno no puede estar dos veces en un taller los mismos días (la
+    // base de datos también lo impide).
+    const repetidos = tramosRepetidos(S.tallerRecibos, {
+      tallerId: taller.id, alumnoId: alumno?.id, tallerAlumnoId: recibo ? recibo.taller_alumno_id : externoElegido?.id,
+      tramos, exceptoId: recibo?.id
+    });
+    if (repetidos.length) return msg(`No se puede: ya está apuntado a "${taller.nombre}" estos días: ${textoTramos(repetidos)}.`);
+    // Ni "de nuevo" como niño de fuera alguien que ya está en las listas.
+    if (!recibo && F.tipo === 'externo' && !externoElegido) {
+      const nuevo = apellidosNormalizados(F.nuevoNombre);
+      const mismoExterno = S.tallerAlumnos.find(x => apellidosNormalizados(x.nombre) === nuevo);
+      if (mismoExterno) return msg(`"${mismoExterno.nombre}" ya está en los alumnos de talleres: elígelo en la lista de arriba.`);
+      const deAcademia = S.alumnos.find(a => a.estado === 'activo' && apellidosNormalizados(a.nombre) === nuevo);
+      if (deAcademia) return msg(`"${deAcademia.nombre}" es alumno de la academia: apúntalo en “Alumno de la academia”.`);
+    }
+
+    $('ap-guardar').disabled = true;
+    const falla = (t) => { $('ap-guardar').disabled = false; msg(t); };
+    const comunes = {
+      taller_id: taller.id, tramos, semanas: semanasDeTramos(tramos), concepto: conceptoTaller(taller.nombre, tramos),
+      precio: dinero.precio, descuento: dinero.descuento, importe: dinero.importe,
+      contacto_nombre: F.contacto.trim() || null, telefono: telefono || null
+    };
+
+    if (recibo) {
+      // Solo se edita mientras no está cobrado.
+      const { data, error } = await S.sb.from('taller_recibos').update(comunes).eq('id', recibo.id).eq('estado', 'pendiente').select('id');
+      if (error) return falla('Error: ' + error.message);
+      if (!data?.length) return falla('Ya no se puede editar (¿se ha cobrado?): cierra y vuelve a mirar.');
+      cerrarModal();
+      await cargarTalleres();
+      repintarSiTalleres();
+      return avisar('Cambios guardados.');
+    }
+
+    let externoId = externoElegido?.id || null;
+    if (F.tipo === 'externo') {
+      const ficha = { telefono: telefono || externoElegido?.telefono || null };
+      if (!externoId) {
+        const { data, error } = await S.sb.from('taller_alumnos')
+          .insert({ nombre: F.nuevoNombre.trim(), tutor_nombre: F.nuevoTutor.trim() || F.contacto.trim() || null, ...ficha }).select('id').single();
+        if (error) return falla('No se pudo guardar al alumno: ' + error.message);
+        externoId = data.id;
+        // Si luego fallara el apunte, al reintentar no se crea dos veces.
+        F.externoId = externoId;
+        await cargarTalleres();
+      } else if (ficha.telefono !== externoElegido.telefono) {
+        await S.sb.from('taller_alumnos').update(ficha).eq('id', externoId);
+      }
+    }
+    const nombre = alumno?.nombre || S.tallerAlumnos.find(x => x.id === externoId)?.nombre || F.nuevoNombre.trim();
+    const { error } = await S.sb.from('taller_recibos')
+      .insert({ ...comunes, alumno_id: alumno?.id || null, taller_alumno_id: externoId, alumno_nombre: nombre });
+    if (error) return falla('No se pudo apuntar: ' + error.message);
+    cerrarModal();
+    await cargarTalleres();
+    if (S.vista === 'talleres') irATalleres('detalle', taller.id);
+    avisar(`${nombre} apuntado a ${taller.nombre}. Su recibo se genera cuando quieras.`);
+  };
+}
+
+// ------- alumnos que solo van a talleres
+function pintarExternosTaller() {
+  const pagina = document.getElementById('tl-pagina');
+  const lista = S.tallerAlumnos.slice().sort((a, b) => a.nombre.localeCompare(b.nombre));
+  pagina.innerHTML = `
+    <button class="btn liso tl-volver" id="tl-volver">← Todos los talleres</button>
+    <div class="tl-banda" style="--c:#5C1722"><div><h2>👥 Alumnos solo de talleres</h2><p>No cuentan como alumnos de la academia.</p></div></div>
+    ${lista.length === 0
+    ? '<div class="vacio">Todavía no hay ninguno.<br><small>Se añaden al apuntar a alguien como “Solo va a talleres”.</small></div>'
+    : `<div class="tabla-wrap"><table>
+      <thead><tr><th>Alumno / alumna</th><th>Tutor</th><th>Teléfono</th><th>Talleres</th><th></th></tr></thead>
+      <tbody>${lista.map(x => {
+        const suyos = S.tallerRecibos.filter(r => r.taller_alumno_id === x.id);
+        return `<tr>
+          <td><strong>${e(x.nombre)}</strong>${x.notas ? `<br><small>${e(x.notas)}</small>` : ''}</td>
+          <td>${e(x.tutor_nombre || '—')}</td>
+          <td>${e(x.telefono || '—')}</td>
+          <td>${[...new Set(suyos.map(r => r.taller_id))].map(chipTaller).join(' ') || '<small>ninguno ahora</small>'}</td>
+          <td class="acciones">
+            <button class="btn chico" data-ex-apuntar="${x.id}">+ Apuntar</button>
+            <button class="btn chico liso" data-ex-editar="${x.id}">Editar</button>
+            ${suyos.length ? '' : `<button class="btn chico liso peligro" data-ex-borrar="${x.id}" title="Borrar">✕</button>`}
+          </td></tr>`;
+      }).join('')}</tbody></table></div>`}`;
+  document.getElementById('tl-volver').onclick = () => irATalleres('tarjetas');
+  const externo = (id) => S.tallerAlumnos.find(x => x.id === id);
+  pagina.querySelectorAll('[data-ex-apuntar]').forEach(b => b.onclick = () => modalApuntarTaller({ externo: externo(b.dataset.exApuntar) }));
+  pagina.querySelectorAll('[data-ex-editar]').forEach(b => b.onclick = () => modalEditarExterno(externo(b.dataset.exEditar)));
+  pagina.querySelectorAll('[data-ex-borrar]').forEach(b => b.onclick = async () => {
+    const x = externo(b.dataset.exBorrar);
+    if (!(await confirmarAccion(`¿Borrar a ${x.nombre} de los alumnos de talleres? No está apuntado a nada.`))) return;
+    const { error } = await S.sb.from('taller_alumnos').delete().eq('id', x.id);
+    if (error) return avisar('Error: ' + error.message, true);
+    await cargarTalleres();
+    repintarSiTalleres();
+  });
+}
+
+function modalEditarExterno(x) {
+  abrirModal(`
+  <h2>Editar — ${e(x.nombre)}</h2>
+  <label>Nombre y apellidos *<input id="ex-nombre" value="${e(x.nombre)}"></label>
+  <label>Padre / madre / tutor<input id="ex-tutor" value="${e(x.tutor_nombre || '')}"></label>
+  <label>Teléfono / WhatsApp<input id="ex-telefono" inputmode="tel" value="${e(x.telefono || '')}"></label>
+  <label>Notas (alergias, quién recoge…)<input id="ex-notas" value="${e(x.notas || '')}"></label>
+  <div class="pie-modal">
+    <button class="btn liso" id="m-cancelar">Cancelar</button>
+    <button class="btn primario" id="ex-guardar">Guardar</button>
+  </div>
+  <p id="m-msg" class="error"></p>`);
+  document.getElementById('m-cancelar').onclick = cerrarModal;
+  document.getElementById('ex-guardar').onclick = async () => {
+    const nombre = document.getElementById('ex-nombre').value.trim();
+    if (!nombre) { document.getElementById('m-msg').textContent = 'El nombre es obligatorio.'; return; }
+    const { error } = await S.sb.from('taller_alumnos').update({
+      nombre,
+      tutor_nombre: document.getElementById('ex-tutor').value.trim() || null,
+      telefono: document.getElementById('ex-telefono').value.trim() || null,
+      notas: document.getElementById('ex-notas').value.trim() || null
+    }).eq('id', x.id);
+    if (error) { document.getElementById('m-msg').textContent = 'Error: ' + error.message; return; }
+    cerrarModal();
+    await cargarTalleres();
+    repintarSiTalleres();
+    avisar('Guardado.');
+  };
+}
+
+// ------- talleres en otras pantallas
+// Alumnos de la pestaña "Alumnos": los filtros de siempre más el de talleres
+// (aparte, para no arrastrarlo a "Información alumnado").
+function alumnosDeLaPestana() {
+  const f = S.filtros.taller;
+  const lista = alumnosFiltrados();
+  if (!S.profesor?.es_admin || !f) return lista;
+  const en = new Set(S.tallerRecibos.filter(r => f === 'alguno' || r.taller_id === f).map(r => r.alumno_id));
+  return lista.filter(a => en.has(a.id));
+}
+// Chips de los talleres de un alumno (para la lista de Alumnos).
+function chipsTalleresDeAlumno(alumnoId) {
+  if (!S.profesor?.es_admin) return '';
+  return [...new Set(S.tallerRecibos.filter(r => r.alumno_id === alumnoId).map(r => r.taller_id))].map(chipTaller).join(' ');
+}
+
 function separarNombreApellidos(a) {
   if (a.apellidos) {
     let base = a.nombre || '';
@@ -2819,6 +4256,8 @@ function modalAlumno(alumno) {
     ? S.recibos.filter(r => r.alumno_id === alumno.id)
       .sort((x, y) => (y.fecha_emision || '').localeCompare(x.fecha_emision || ''))
     : [];
+  const historialTalleres = alumno && S.profesor?.es_admin
+    ? S.tallerRecibos.filter(r => r.alumno_id === alumno.id) : [];
 
   abrirModal(`
   <h2>${alumno ? 'Ficha de ' + e(a.nombre) : 'Nuevo alumno'}</h2>
@@ -2890,6 +4329,20 @@ function modalAlumno(alumno) {
     </tr>`).join('')}
     </tbody>
   </table></div>`}` : ''}
+  ${historialTalleres.length ? `
+  <h3 class="seccion">Talleres</h3>
+  <div class="tabla-wrap"><table>
+    <thead><tr><th>Taller</th><th>Fechas</th><th>Importe</th><th>Estado</th><th></th></tr></thead>
+    <tbody>
+    ${historialTalleres.map(r => `<tr>
+      <td>${chipTaller(r.taller_id)}</td>
+      <td><small>${e(textoTramos(r.tramos))}</small></td>
+      <td><strong>${formatoImporte(Number(r.importe))}€</strong></td>
+      <td>${chipCortoTaller(r)}</td>
+      <td class="acciones">${r.referencia != null ? `<button type="button" class="btn chico liso" data-pdf-taller="${r.id}">PDF</button>` : ''}</td>
+    </tr>`).join('')}
+    </tbody>
+  </table></div>` : ''}
   <h3 class="seccion">Información adicional</h3>
   <label>Intolerancias
     <div class="cuenta-opciones compacta" id="a-intol-modo">
@@ -3024,6 +4477,10 @@ function modalAlumno(alumno) {
     if (btnBaja) btnBaja.onclick = () => modalSistemaBajas(alumno);
     const btnRe = document.getElementById('a-reactivar');
     if (btnRe) btnRe.onclick = () => guardarFicha('activo');
+    document.querySelectorAll('[data-pdf-taller]').forEach(b => b.onclick = async () => {
+      try { await abrirPdfTaller(S.tallerRecibos.find(x => x.id === b.dataset.pdfTaller)); }
+      catch (err) { avisar('No se pudo hacer el PDF: ' + err.message, true); }
+    });
     document.querySelectorAll('[data-pdf-hist]').forEach(b => b.onclick = async () => {
       const r = S.recibos.find(x => x.id === b.dataset.pdfHist);
       const abierto = await window.api.openPdf(r.pdf_path);
@@ -3676,7 +5133,7 @@ function modalBajasAsignaturaSinVer(lista) {
 }
 
 async function exportarAlumnosCsv() {
-  const csv = aCsv(alumnosFiltrados(), [
+  const csv = aCsv(alumnosDeLaPestana(), [
     { titulo: 'Nombre', valor: a => a.nombre },
     { titulo: 'Asignaturas', valor: a => (a.matriculas || [])
       .map(m => `${m.asignaturas?.nombre} (${m.tarifa}€/${m.tipo_tarifa})`).join(' | ') },
@@ -5966,10 +7423,10 @@ function modalJustificantePago(r) {
   };
 }
 
-function modalCobroRapido(mensaje, onElegir) {
+function modalCobroRapido(mensaje, onElegir, dondeQueda = 'su justificante de pago queda en "Justificantes por enviar" (WhatsApp o papel)') {
   abrirModal(`
   <h2>⚡ Cobro rápido</h2>
-  <p class="ayuda">${mensaje} No se enviará el recibo: se marca como cobrado directamente y su justificante de pago queda en "Justificantes por enviar" (WhatsApp o papel).</p>
+  <p class="ayuda">${mensaje} No se enviará el recibo: se marca como cobrado directamente y ${dondeQueda}.</p>
   <div class="pie-modal columna">
     <button class="btn cobro-rapido" id="cr-efectivo">💶 Efectivo</button>
     <button class="btn cobro-rapido" id="cr-banco">🏦 Banco</button>
@@ -8183,7 +9640,9 @@ function modalCategoriaMovimientos(tipo, categoria, claveMes, filtroCuenta = nul
       <td>${m.cuenta ? `<span class="chip activo">${m.cuenta === 'banco' ? 'Banco' : 'Efectivo'}</span>` : '<small class="ayuda">sin clasificar</small>'}</td>
       <td><small>${e(m.descripcion || '')}</small></td>
       <td class="acciones">${m.origen !== 'manual'
-        ? '<small class="ayuda" title="Viene de un recibo cobrado (o de un pago parcial); para quitarlo, deshaz el cobro o quita el pago en Recibos">ligado a un recibo</small>'
+        ? (m.taller_recibo_id
+          ? '<small class="ayuda" title="Viene de un taller cobrado; para quitarlo, deja el cobro en pendiente en Talleres">ligado a un taller</small>'
+          : '<small class="ayuda" title="Viene de un recibo cobrado (o de un pago parcial); para quitarlo, deshaz el cobro o quita el pago en Recibos">ligado a un recibo</small>')
         : `<button class="btn chico liso peligro" data-borrar-fin="${m.id}">✕</button>`}</td>
     </tr>`).join('')}
     </tbody>

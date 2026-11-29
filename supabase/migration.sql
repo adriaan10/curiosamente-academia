@@ -3757,3 +3757,73 @@ alter table public.alumnos add column matricula_importe numeric;
 -- los días que se AÑADEN, para no bloquear a quien ya tuviera un choque antiguo);
 -- probado en transacción deshecha (añadir día que choca: rechazado; sin choque:
 -- permitido; quitar días: siempre permitido).
+
+-- TALLERES (29/11/2026, sin publicar; lo pidió la jefa). Migración `talleres`:
+-- apartado APARTE de `recibos` (a propósito: esa tabla da por hecho que un recibo
+-- de un mes es la mensualidad — trigger de duplicados, "sin recibo del mes",
+-- ingreso como Mensualidad, hermanos). Tablas nuevas, solo admin (RLS) y en
+-- supabase_realtime: talleres (tipos: Navidad, Lego…), taller_alumnos (niños que
+-- SOLO van a talleres; no cuentan como alumnos) y taller_recibos (cada apuntado
+-- es un recibo con todas sus semanas = el lunes de cada una; precio y descuento a
+-- mano; numeración propia T-00001). finanzas_movimientos.taller_recibo_id + trigger
+-- sincronizar_finanzas_taller: al cobrar, ingreso "Talleres" con la fecha de
+-- COBRO en hora de España (31/12 a las 00:30 locales cuenta en enero); se quita
+-- al volver a pendiente o borrar. Probado en transacción deshecha y en la app con
+-- datos ZZ (borrados; numeración reiniciada: el primero será T-00001). No se ha
+-- tocado nada de recibos, sus triggers ni la función enviar-whatsapp.
+-- App: pestaña Talleres (admin), filtro "Talleres" en Alumnos y en la ficha,
+-- sección en Admin Revisor y en Movimientos; PDF propio con la marca
+-- (generarReciboTallerPdf); lib/talleres.js con tests. WhatsApp con las
+-- plantillas aprobadas: enviar_recibo dice "el recibo del mes de {{2}}", así que
+-- se manda "diciembre-enero (Taller Navidad, 1 semana)"; recibo_pagado dice "tu
+-- pago correspondiente de {{2}}" y lleva el concepto. SIN PROBAR un envío real.
+-- La función enviar-mensaje tiene además accion:'plantillas' (solo admin, solo
+-- lectura) para ver el texto y estado de las plantillas en Meta.
+
+-- TALLERES, 2ª vuelta (29/11/2026, sin publicar). Migración
+-- `talleres_apuntar_sin_recibo_y_fechas`, a petición de Adrián/jefa:
+-- 1) Apuntar ya NO crea el recibo. referencia deja de ser identity y es nula
+--    hasta generar; recibo_generado_en/por; trigger numerar_recibo_taller pone el
+--    número (secuencia propia) al generarlo y no deja inventarlo ni cambiarlo; no
+--    se puede cobrar sin recibo.
+-- 2) Fechas en un calendario dibujado: taller_recibos.tramos jsonb
+--    [{desde,hasta}] (uno o varios; `semanas` se deriva de ellos) y
+--    talleres.fecha_desde/fecha_hasta opcionales (se proponen al apuntar).
+-- Probado en transacción deshecha y en la app (datos ZZ borrados; secuencia en 1).
+-- App: talleres en TARJETAS, dentro una ficha por apuntado con pasos
+-- Apuntado → Recibo → Cobrado y "Generar recibos que faltan"; textos "alumno o
+-- alumna de talleres"; sin ejemplos en la casilla del nombre.
+
+-- TALLERES, 3ª vuelta (29/11/2026, sin publicar):
+-- 1) Migración `talleres_sin_alumno_repetido`: trigger impedir_taller_repetido
+--    (el mismo alumno no puede estar dos veces en el MISMO taller los mismos
+--    días; en otro taller sí) con bloqueo por alumno+taller; índice único de
+--    nombre en taller_alumnos. Probado en transacción deshecha.
+--    En la app, además: sus días cogidos salen rayados en el calendario y no se
+--    pueden elegir ni pasar por encima; no deja recrear como "solo talleres" a
+--    alguien que ya está (en esas listas o en la academia).
+-- 2) "Generar todos los recibos (n)" visible en cada taller con 1 o más sin recibo.
+-- 3) Vista "Control" (por taller y general): recibo · enviado · pagado ·
+--    justificante de cada uno, contadores que filtran, y en cada tarjeta
+--    "Han pagado x de n" y lo que falta.
+
+-- TALLERES, 4ª vuelta (29/11/2026, sin publicar): cobro rápido, pago
+-- incompleto y cobrado, igual que en los recibos de la academia. Migración
+-- `talleres_cobro_rapido_y_pagos_parciales`:
+--  - taller_recibos.cobro_rapido e importe_parcial (siempre menor que importe).
+--  - Tabla taller_pagos (solo admin, en supabase_realtime) y
+--    finanzas_movimientos.taller_pago_id (en cascada).
+--  - Cada pago crea su ingreso "Talleres" ('automatico_parcial') con la fecha
+--    del pago. Al dar por cobrado algo que iba a plazos, la PROPIA base de datos
+--    anota el último pago por lo que faltaba (la app solo hace un update).
+--  - Volver a pendiente borra los pagos y sus ingresos en el mismo paso.
+--  - Bloqueado en la base de datos: pago sin recibo generado, sobre algo ya
+--    cobrado o que llegue al total; cambiar el importe o la fecha de un pago;
+--    quitar un pago de algo cobrado; quitar del taller a quien tenga pagos.
+--  - sincronizar_finanzas_taller reescrita (con pagos no crea el ingreso único).
+-- Probado en transacción deshecha (17 casos) y en la app con datos ZZ, borrados
+-- después. El justificante parcial usa la plantilla pagado_parcial, cuyo texto
+-- dice "pendientes de este mes". SIN PROBAR un envío real.
+-- PUBLICADO en la 1.23.14 (todo lo de TALLERES de arriba). Antes, Adrián probó
+-- el envío real por WhatsApp del recibo y del justificante de un taller; el del
+-- pago parcial sigue sin probar. Datos de prueba borrados (numeración en 1).
