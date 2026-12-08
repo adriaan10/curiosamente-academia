@@ -7430,10 +7430,15 @@ async function cobrarRecibos(lista, cuenta, rapido, quedan = []) {
 function pedirCobro(r, rapido) {
   const hermanos = recibosHermanosDe(r).filter(h => h.estado !== 'pagado');
   if (!hermanos.length) {
-    const cual = `el recibo de ${e(r.alumnos?.nombre || 'este alumno')} (${formatoImporte(r.importe)}€, ${e(r.concepto)})?${notaPagosAnteriores([r])}`;
+    const nombre = e(r.alumnos?.nombre || 'este alumno');
+    const enPersona = rapido ? ' en persona' : '';
+    // Con pagos parciales, la cifra que sale es SOLO lo que falta por cobrar.
+    const pregunta = (Number(r.importe_parcial) > 0
+      ? `¿Cómo se han cobrado${enPersona} los <strong>${formatoImporte(importePorCobrar(r))}€</strong> que faltaban del recibo de ${nombre} (${e(r.concepto)})?`
+      : `¿Cómo se ha cobrado${enPersona} el recibo de ${nombre} (${formatoImporte(r.importe)}€, ${e(r.concepto)})?`) + notaPagosAnteriores([r]);
     return rapido
-      ? modalCobroRapido(`¿Cómo se ha cobrado en persona ${cual}`, (cuenta) => cobrarRecibos([r], cuenta, true))
-      : modalElegirCuentaCobro('Marcar como cobrado', `¿Cómo se ha cobrado ${cual}`, (cuenta) => cobrarRecibos([r], cuenta, false));
+      ? modalCobroRapido(pregunta, (cuenta) => cobrarRecibos([r], cuenta, true))
+      : modalElegirCuentaCobro('Marcar como cobrado', pregunta, (cuenta) => cobrarRecibos([r], cuenta, false));
   }
   const clase = rapido ? 'cobro-rapido' : 'primario';
   modalElegirHermanos({

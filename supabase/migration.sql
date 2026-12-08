@@ -3832,3 +3832,5 @@ alter table public.alumnos add column matricula_importe numeric;
 -- todos a la fuerza. "✓ Cobrado", "⚡ Cobro rápido" y "↩ Pendiente" enseñan la
 -- lista de hermanos del mismo mes con casillas (todos marcados de entrada) y el
 -- total; solo se toca lo marcado. Sin cambios en la base de datos.
+-- 1.23.16: en "Cobrado" de un recibo con pagos parciales, la ventana enseña solo
+-- lo que falta (antes ponía el total, aunque solo se anotaba el resto).
