@@ -45,6 +45,15 @@ export function mismosMesesDeRecibo(a, b) {
   return clave(a) === clave(b);
 }
 
+// Lo que falta por cobrar de un recibo (el total menos sus pagos parciales) y la
+// suma de varios: para elegir qué hermanos se cobran.
+export function importePorCobrar(r) {
+  return (Math.round(Number(r.importe || 0) * 100) - Math.round(Number(r.importe_parcial || 0) * 100)) / 100;
+}
+export function sumaPorCobrar(recibos) {
+  return recibos.reduce((s, r) => s + Math.round(importePorCobrar(r) * 100), 0) / 100;
+}
+
 export function linkWhatsApp(telefono, mensaje) {
   const t = telefonoWa(telefono);
   if (!t) return null;

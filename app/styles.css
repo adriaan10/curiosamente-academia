@@ -229,6 +229,23 @@ td small { color: var(--gris); }
 .cuenta-opcion:hover { border-color: var(--naranja); }
 
 /* Pago incompleto: resumen y historial de pagos, y recuadro previo al envío */
+/* Elegir qué hermanos se cobran */
+.lista-hermanos { display: flex; flex-direction: column; gap: 8px; margin: 12px 0 10px; }
+.modal .fila-hermano {
+  display: flex; flex-direction: row; align-items: center; gap: 12px; margin: 0; padding: 10px 14px; cursor: pointer; text-align: left;
+  border: 2px solid var(--borde); border-radius: 12px; background: #fff; color: var(--tinta); font-size: 14px;
+}
+.fila-hermano input { width: 20px; height: 20px; margin: 0; flex: none; accent-color: var(--verde); }
+.fila-hermano .fh-quien { flex: 1; min-width: 0; display: flex; flex-direction: column; font-size: 15px; }
+.fila-hermano small { color: var(--gris); font-size: 12px; font-weight: 400; }
+.fila-hermano .fh-importe { display: flex; flex-direction: column; align-items: flex-end; white-space: nowrap; }
+.fila-hermano .fh-importe b { font-size: 20px; }
+.modal .fila-hermano.marcada { border-color: var(--verde); background: #f4faf6; }
+.fila-hermano.marcada .fh-nota { color: var(--verde); font-weight: 600; }
+.fila-hermano:not(.marcada) .fh-quien strong, .fila-hermano:not(.marcada) .fh-importe b { opacity: .45; }
+.total-hermanos { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; background: var(--naranja-suave); border-radius: 10px; padding: 10px 14px; font-weight: 600; }
+.total-hermanos b { font-size: 26px; }
+
 .resumen-pagos { display: flex; gap: 10px; margin: 10px 0 12px; }
 .resumen-pagos > div { flex: 1; background: var(--naranja-suave); border-radius: 10px; padding: 10px 14px; display: flex; flex-direction: column; }
 .resumen-pagos small { color: var(--gris); font-size: 12px; }

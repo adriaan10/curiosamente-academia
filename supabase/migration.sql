@@ -3827,3 +3827,8 @@ alter table public.alumnos add column matricula_importe numeric;
 -- PUBLICADO en la 1.23.14 (todo lo de TALLERES de arriba). Antes, Adrián probó
 -- el envío real por WhatsApp del recibo y del justificante de un taller; el del
 -- pago parcial sigue sin probar. Datos de prueba borrados (numeración en 1).
+
+-- 1.23.15 (09/12/2026; lo pidió el jefe): al cobrar a un hermano ya no se cobran
+-- todos a la fuerza. "✓ Cobrado", "⚡ Cobro rápido" y "↩ Pendiente" enseñan la
+-- lista de hermanos del mismo mes con casillas (todos marcados de entrada) y el
+-- total; solo se toca lo marcado. Sin cambios en la base de datos.

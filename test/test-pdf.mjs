@@ -1,7 +1,7 @@
 // Test rápido: conversión de importe a letras + generación de un recibo PDF de muestra.
 import { importeALetras } from '../src/lib/numeroALetras.js';
 import { generarReciboPdf, nombreArchivoRecibo } from '../src/lib/pdf.js';
-import { conceptoDesdeMeses, telefonoWa, formatoImporte, mismosMesesDeRecibo } from '../src/lib/util.js';
+import { conceptoDesdeMeses, telefonoWa, formatoImporte, mismosMesesDeRecibo, importePorCobrar, sumaPorCobrar } from '../src/lib/util.js';
 import fs from 'node:fs';
 
 let fallos = 0;
@@ -45,6 +45,15 @@ esperar(mismosMesesDeRecibo(oct, nov), false, 'octubre con noviembre, emitidos e
 esperar(mismosMesesDeRecibo({ periodos: ['2026-10', '2026-11'] }, { periodos: ['2026-11', '2026-10'] }), true, 'mismos varios meses en otro orden');
 esperar(mismosMesesDeRecibo({ periodos: ['2026-10', '2026-11'] }, nov), false, 'octubre+noviembre con solo noviembre NO');
 esperar(mismosMesesDeRecibo({ periodos: null, fecha_emision: '2026-05-03' }, { periodos: [], fecha_emision: '2026-05-20' }), true, 'sin periodos: cae al mes de emisión');
+
+// ---- hermanos: cuánto se cobra con los marcados ----
+const tres = [{ importe: 60 }, { importe: '60.00' }, { importe: 65 }];
+esperar(sumaPorCobrar(tres), 185, 'los tres hermanos');
+esperar(sumaPorCobrar(tres.slice(0, 2)), 120, 'solo dos: 60 + 60');
+esperar(importePorCobrar({ importe: 65, importe_parcial: 30 }), 35, 'con pago parcial solo cuenta lo que falta');
+esperar(sumaPorCobrar([{ importe: 65, importe_parcial: 30 }, { importe: 60 }]), 95, 'suma con uno a plazos');
+esperar(sumaPorCobrar([{ importe: 0.1 }, { importe: 0.2 }]), 0.3, 'sin errores de decimales');
+esperar(sumaPorCobrar([]), 0, 'ninguno marcado');
 
 // ---- formato importe ----
 esperar(formatoImporte(210), '210', 'importe entero');

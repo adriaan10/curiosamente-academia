@@ -5,7 +5,7 @@ import { importeALetras } from './lib/numeroALetras.js';
 import { generarReciboPdf, generarReciboTallerPdf, nombreArchivoRecibo } from './lib/pdf.js';
 import {
   MESES, conceptoDesdeMeses, hoyDDMMAAAA, telefonoWa,
-  formatoImporte, aCsv, escapeHtml, mesesDeRecibo, mismosMesesDeRecibo
+  formatoImporte, aCsv, escapeHtml, mesesDeRecibo, mismosMesesDeRecibo, importePorCobrar, sumaPorCobrar
 } from './lib/util.js';
 import {
   CATEGORIAS as CATEGORIAS_MOV, TIPOS as TIPOS_MOV, construirEventos, filtrarEventos, agruparPorDia,
@@ -7355,6 +7355,135 @@ async function registrarPagosRestantes(recibos, cuenta) {
   return error ? error.message : null;
 }
 
+// ------- cobro de hermanos: elegir cuáles
+// A veces una familia paga solo a algunos hermanos. Cuando un recibo va con
+// otros (mismo mes y mismo paso) se enseña la lista con casillas: salen todos
+// marcados (si pagan todo es como antes) y solo se toca lo que quede marcado.
+function modalElegirHermanos({ titulo, ayuda, recibos, resumen, marcado, sinMarcar, detalle, botones, avisarAnteriores, onElegir }) {
+  const lista = recibos.slice().sort((a, b) => (a.alumnos?.nombre || '').localeCompare(b.alumnos?.nombre || ''));
+  abrirModal(`
+  <h2>${titulo}</h2>
+  <p class="ayuda">${ayuda}</p>
+  <div class="lista-hermanos">${lista.map(r => `
+    <label class="fila-hermano">
+      <input type="checkbox" data-hermano="${r.id}" checked>
+      <span class="fh-quien">
+        <strong>${e(r.alumnos?.nombre || 'Alumno')}</strong>
+        <small>R-${String(r.referencia).padStart(5, '0')} · ${e(r.concepto)}${r.progenitor ? ` · ${r.progenitor === 'madre' ? 'Madre' : 'Padre'}` : ''}${detalle ? ` · ${e(detalle(r))}` : ''}</small>
+      </span>
+      <span class="fh-importe">
+        <b>${formatoImporte(importePorCobrar(r))}€</b>
+        ${Number(r.importe_parcial) > 0 ? `<small>quedan, de ${formatoImporte(r.importe)}€</small>` : ''}
+        <small class="fh-nota"></small>
+      </span>
+    </label>`).join('')}
+  </div>
+  <div class="total-hermanos"><span id="fh-resumen"></span><b id="fh-total"></b></div>
+  <p class="ayuda" id="fh-anteriores"></p>
+  <div class="pie-modal columna">
+    ${botones.map(b => `<button type="button" class="btn ${b.clase}" data-fh="${b.valor}">${b.texto}</button>`).join('')}
+    <button class="btn liso" id="m-cancelar">Cancelar</button>
+  </div>`);
+  const casillas = [...document.querySelectorAll('[data-hermano]')];
+  const elegidos = () => lista.filter(r => casillas.some(c => c.dataset.hermano === r.id && c.checked));
+  const pintar = () => {
+    const sel = elegidos();
+    casillas.forEach(c => {
+      const fila = c.closest('.fila-hermano');
+      fila.classList.toggle('marcada', c.checked);
+      fila.querySelector('.fh-nota').textContent = c.checked ? marcado : sinMarcar;
+    });
+    document.getElementById('fh-resumen').textContent = `${resumen} (${sel.length} de ${lista.length})`;
+    document.getElementById('fh-total').textContent = `${formatoImporte(sumaPorCobrar(sel))}€`;
+    document.getElementById('fh-anteriores').innerHTML = avisarAnteriores ? notaPagosAnteriores(sel) : '';
+    document.querySelectorAll('[data-fh]').forEach(b => { b.disabled = !sel.length; });
+  };
+  casillas.forEach(c => { c.onchange = pintar; });
+  document.getElementById('m-cancelar').onclick = cerrarModal;
+  document.querySelectorAll('[data-fh]').forEach(b => b.onclick = () => {
+    const sel = elegidos();
+    if (!sel.length) return;
+    document.querySelectorAll('[data-fh]').forEach(x => { x.disabled = true; }); // sin dobles cobros
+    onElegir(sel, b.dataset.fh, lista.filter(r => !sel.includes(r)));
+  });
+  pintar();
+}
+
+// Marca como cobrados esos recibos (cobro normal o rápido). Si alguno tenía
+// pagos parciales, solo se anota lo que le faltaba.
+async function cobrarRecibos(lista, cuenta, rapido, quedan = []) {
+  const comoQue = rapido ? 'cobro rápido' : 'cobrado';
+  const errorPagos = await registrarPagosRestantes(lista, cuenta);
+  if (errorPagos) { cerrarModal(); return avisar('Error al registrar el cobro: ' + errorPagos, true); }
+  const { error } = await S.sb.from('recibos')
+    .update({ estado: 'pagado', fecha_pago: new Date().toISOString(), cuenta, cobro_rapido: rapido, cobrado_por: S.profesor.id, pdf_path: null })
+    .in('id', lista.map(x => x.id));
+  cerrarModal();
+  if (error) return avisar(`Error al marcar como ${comoQue}: ` + error.message, true);
+  await Promise.all([cargarRecibos(), cargarFinanzas()]);
+  renderRecibos();
+  // El justificante no se manda solo: lo manda el admin desde "Justificantes
+  // por enviar" (así cualquier profesor puede marcar el pago).
+  avisar(`Marcado como ${comoQue}.${quedan.length ? ` Sigue pendiente: ${quedan.map(x => x.alumnos?.nombre || '').join(', ')}.` : ''}`);
+}
+
+function pedirCobro(r, rapido) {
+  const hermanos = recibosHermanosDe(r).filter(h => h.estado !== 'pagado');
+  if (!hermanos.length) {
+    const cual = `el recibo de ${e(r.alumnos?.nombre || 'este alumno')} (${formatoImporte(r.importe)}€, ${e(r.concepto)})?${notaPagosAnteriores([r])}`;
+    return rapido
+      ? modalCobroRapido(`¿Cómo se ha cobrado en persona ${cual}`, (cuenta) => cobrarRecibos([r], cuenta, true))
+      : modalElegirCuentaCobro('Marcar como cobrado', `¿Cómo se ha cobrado ${cual}`, (cuenta) => cobrarRecibos([r], cuenta, false));
+  }
+  const clase = rapido ? 'cobro-rapido' : 'primario';
+  modalElegirHermanos({
+    titulo: rapido ? '⚡ Cobro rápido — hermanos' : 'Cobrar — hermanos',
+    ayuda: `¿Qué recibos han pagado? <strong>Desmarca los que no</strong> y elige cómo han pagado.${rapido ? ' No se enviará el recibo: el justificante queda en "Justificantes por enviar".' : ''}`,
+    recibos: [r, ...hermanos],
+    resumen: 'Se cobran', marcado: 'se cobra', sinMarcar: 'sigue pendiente',
+    avisarAnteriores: true,
+    botones: [{ valor: 'efectivo', texto: '💶 Efectivo', clase }, { valor: 'banco', texto: '🏦 Banco', clase }],
+    onElegir: (elegidos, cuenta, quedan) => cobrarRecibos(elegidos, cuenta, rapido, quedan)
+  });
+}
+
+// "Volver a pendiente" deshace el cobro entero, no solo el último plazo: si hubo
+// pagos parciales también se borran (y lo que sumaran en Ingresos y gastos),
+// para no dejar un estado a medias confuso.
+async function devolverAPendiente(lista) {
+  const ids = lista.map(x => x.id);
+  await S.sb.from('recibo_pagos').delete().in('recibo_id', ids);
+  const { error } = await S.sb.from('recibos').update({ estado: 'pendiente', fecha_pago: null, fecha_envio_whatsapp_pago: null, envio_pago_por: null, justificante_papel: false, cuenta: null, cobro_rapido: false, cobrado_por: null, importe_parcial: null, pdf_path: null })
+    .in('id', ids);
+  if (error) return avisar('Error: ' + error.message, true);
+  for (const x of lista) {
+    registrarActividad('recibo_pendiente', {
+      alumnoId: x.alumno_id, importe: Number(x.importe),
+      detalle: `R-${String(x.referencia).padStart(5, '0')} · ${x.concepto}`
+    });
+  }
+  await Promise.all([cargarRecibos(), cargarFinanzas()]);
+  renderRecibos();
+  avisar(lista.length === 1 ? 'Recibo devuelto a pendientes.' : `${lista.length} recibos devueltos a pendientes.`);
+}
+
+async function pedirVolverAPendiente(r) {
+  const hermanos = recibosHermanosDe(r).filter(h => h.estado === 'pagado');
+  if (!hermanos.length) {
+    if (!(await confirmarAccion(`¿Estás segura de que quieres volver a dejar PENDIENTE el recibo de ${r.alumnos?.nombre || 'este alumno'} (${formatoImporte(r.importe)}€, ${r.concepto})? Si tenía pagos parciales anotados, también se borran (y lo que sumaran en Ingresos y gastos).`))) return;
+    return devolverAPendiente([r]);
+  }
+  modalElegirHermanos({
+    titulo: '↩ Volver a pendiente — hermanos',
+    ayuda: '¿Cuáles vuelven a pendiente? <strong>Desmarca los que estén bien cobrados.</strong> En los marcados se quita también lo que sumaran en Ingresos y gastos, pagos parciales incluidos.',
+    recibos: [r, ...hermanos],
+    resumen: 'Vuelven a pendiente', marcado: 'vuelve a pendiente', sinMarcar: 'sigue cobrado',
+    detalle: (x) => `${x.fecha_pago ? `cobrado el ${fmtFecha(fechaISO(new Date(x.fecha_pago)))}` : 'cobrado'} ${textoCuentas(x)}`,
+    botones: [{ valor: 'si', texto: '↩ Dejar pendientes', clase: 'primario' }],
+    onElegir: (elegidos) => { cerrarModal(); devolverAPendiente(elegidos); }
+  });
+}
+
 function modalElegirCuentaCobro(titulo, mensaje, onElegir) {
   abrirModal(`
   <h2>${e(titulo)}</h2>
@@ -7882,60 +8011,11 @@ function renderRecibos() {
 
   document.querySelectorAll('[data-pagar]').forEach(b => b.onclick = () => {
     const r = S.recibos.find(x => x.id === b.dataset.pagar);
-    if (!r) return;
-    // Hermanos con recibo del mismo mes aún sin cobrar: se cobran a la vez,
-    // como una sola gestión familiar (se mandaron juntos, se cobran juntos).
-    // Limitación conocida: si alguno de esos hermanos tiene padres separados,
-    // esto también une sus dos recibos (madre/padre) al mismo lote — para
-    // corregir la cuenta de uno solo después, está el botón "✎" de la fila.
-    const hermanos = recibosHermanosDe(r).filter(h => h.estado !== 'pagado');
-    const nombres = [r, ...hermanos].map(x => x.alumnos?.nombre || 'este alumno').join(' y ');
-    const ids = [r.id, ...hermanos.map(h => h.id)];
-    modalElegirCuentaCobro('Marcar como cobrado',
-      `¿Cómo se ha cobrado el recibo de ${e(nombres)}${hermanos.length ? ' (recibo hermanos)' : ''} (${formatoImporte(r.importe)}€, ${e(r.concepto)})?${notaPagosAnteriores([r, ...hermanos])}`,
-      async (cuenta) => {
-        // Si ya había pagos parciales anotados antes, solo se registra el
-        // RESTANTE que falta por cobrar (registrarPagosRestantes se encarga
-        // de calcularlo por cada recibo del grupo) — así no se duplica en
-        // Ingresos y gastos lo que ya se había contabilizado de esos abonos.
-        const errorPagos = await registrarPagosRestantes([r, ...hermanos], cuenta);
-        if (errorPagos) { cerrarModal(); return avisar('Error al registrar el cobro: ' + errorPagos, true); }
-        const { error } = await S.sb.from('recibos')
-          .update({ estado: 'pagado', fecha_pago: new Date().toISOString(), cuenta, cobro_rapido: false, cobrado_por: S.profesor.id, pdf_path: null })
-          .in('id', ids);
-        cerrarModal();
-        if (error) return avisar('Error al marcar como cobrado: ' + error.message, true);
-        await Promise.all([cargarRecibos(), cargarFinanzas()]);
-        renderRecibos();
-        // El envío del justificante ya no es automático: solo el admin lo manda,
-        // desde la pestaña "Pagados por enviar" (así cualquier profesor puede
-        // marcar el pago sin depender de tener acceso a WhatsApp).
-        avisar('Marcado como cobrado.');
-      });
+    if (r) pedirCobro(r, false);
   });
   document.querySelectorAll('[data-cobro-rapido]').forEach(b => b.onclick = () => {
     const r = S.recibos.find(x => x.id === b.dataset.cobroRapido);
-    if (!r) return;
-    // Mismo criterio que el cobro normal: si hay hermanos con recibo del
-    // mismo mes sin cobrar, se cobran juntos (lo normal si el padre paga en
-    // persona por los dos a la vez).
-    const hermanos = recibosHermanosDe(r).filter(h => h.estado !== 'pagado');
-    const nombres = [r, ...hermanos].map(x => x.alumnos?.nombre || 'este alumno').join(' y ');
-    const ids = [r.id, ...hermanos.map(h => h.id)];
-    modalCobroRapido(
-      `¿Cómo se ha cobrado en persona el recibo de ${e(nombres)}${hermanos.length ? ' (recibo hermanos)' : ''} (${formatoImporte(r.importe)}€, ${e(r.concepto)})?${notaPagosAnteriores([r, ...hermanos])}`,
-      async (cuenta) => {
-        const errorPagos = await registrarPagosRestantes([r, ...hermanos], cuenta);
-        if (errorPagos) { cerrarModal(); return avisar('Error al registrar el cobro: ' + errorPagos, true); }
-        const { error } = await S.sb.from('recibos')
-          .update({ estado: 'pagado', fecha_pago: new Date().toISOString(), cuenta, cobro_rapido: true, cobrado_por: S.profesor.id, pdf_path: null })
-          .in('id', ids);
-        cerrarModal();
-        if (error) return avisar('Error al marcar como cobro rápido: ' + error.message, true);
-        await Promise.all([cargarRecibos(), cargarFinanzas()]);
-        renderRecibos();
-        avisar('Marcado como cobro rápido.');
-      });
+    if (r) pedirCobro(r, true);
   });
   document.querySelectorAll('[data-pago-incompleto]').forEach(b => b.onclick = () => {
     const r = S.recibos.find(x => x.id === b.dataset.pagoIncompleto);
@@ -7971,31 +8051,9 @@ function renderRecibos() {
     const r = S.recibos.find(x => x.id === b.dataset.corregirCobro);
     if (r) modalCorregirCobro(r);
   });
-  document.querySelectorAll('[data-despagar]').forEach(b => b.onclick = async () => {
+  document.querySelectorAll('[data-despagar]').forEach(b => b.onclick = () => {
     const r = S.recibos.find(x => x.id === b.dataset.despagar);
-    if (!r) return;
-    const hermanos = recibosHermanosDe(r).filter(h => h.estado === 'pagado');
-    const nombres = [r, ...hermanos].map(x => x.alumnos?.nombre || 'este alumno').join(' y ');
-    // "Volver a pendiente" deshace el cobro entero, no solo el último plazo:
-    // si hubo pagos parciales antes de completarlo, también se borran (y con
-    // ellos, lo que hubieran sumado ya en Ingresos y gastos) — el recibo
-    // queda como si no se hubiera cobrado nada de él, para no dejar un
-    // estado a medias confuso.
-    if (!(await confirmarAccion(`¿Estás segura de que quieres volver a dejar PENDIENTE el recibo de ${nombres} (${formatoImporte(r.importe)}€, ${r.concepto})? Si tenía pagos parciales anotados, también se borran (y lo que sumaran en Ingresos y gastos).`))) return;
-    const ids = [r.id, ...hermanos.map(h => h.id)];
-    await S.sb.from('recibo_pagos').delete().in('recibo_id', ids);
-    const { error } = await S.sb.from('recibos').update({ estado: 'pendiente', fecha_pago: null, fecha_envio_whatsapp_pago: null, envio_pago_por: null, justificante_papel: false, cuenta: null, cobro_rapido: false, cobrado_por: null, importe_parcial: null, pdf_path: null })
-      .in('id', ids);
-    if (error) return avisar('Error: ' + error.message, true);
-    for (const x of [r, ...hermanos]) {
-      registrarActividad('recibo_pendiente', {
-        alumnoId: x.alumno_id, importe: Number(x.importe),
-        detalle: `R-${String(x.referencia).padStart(5, '0')} · ${x.concepto}`
-      });
-    }
-    await Promise.all([cargarRecibos(), cargarFinanzas()]);
-    renderRecibos();
-    avisar('Recibo devuelto a pendientes.');
+    if (r) pedirVolverAPendiente(r);
   });
   document.querySelectorAll('[data-borrar-recibo]').forEach(b => b.onclick = async () => {
     const r = S.recibos.find(x => x.id === b.dataset.borrarRecibo);
