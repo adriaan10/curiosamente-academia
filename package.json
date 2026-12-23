@@ -1,6 +1,6 @@
 {
   "name": "curiosamente-app",
-  "version": "1.23.16",
+  "version": "1.23.17",
   "description": "App de escritorio de gestión de alumnos y recibos para Academia Curiosamente",
   "main": "main.js",
   "scripts": {

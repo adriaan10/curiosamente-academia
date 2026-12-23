@@ -3834,3 +3834,21 @@ alter table public.alumnos add column matricula_importe numeric;
 -- total; solo se toca lo marcado. Sin cambios en la base de datos.
 -- 1.23.16: en "Cobrado" de un recibo con pagos parciales, la ventana enseña solo
 -- lo que falta (antes ponía el total, aunque solo se anotaba el resto).
+
+-- ============================================================================
+-- MENSAJES: vídeo, plantillas nuevas y estados de entrega (23/12/2026)
+-- ============================================================================
+--  - `mensajes_cabecera_video`: mensajes_plantillas + lleva_video, video_ruta,
+--    video_media_id, video_media_en; bucket privado `mensajes` (16 MB, mp4) con
+--    lectura y subida solo para admin. enviar-mensaje sube el vídeo a Meta y
+--    reutiliza el id 25 días.
+--  - Datos: activadas felicitacion_navidad, recibo_enviado_por_error,
+--    recibo_cantidad_incorrecta y justificante_enviado_por_error (mismos nombres
+--    que en Meta).
+--  - `mensajes_titulo_y_pie_de_vista_previa`: titulo_mensaje y pie, solo para
+--    que la vista previa se vea como la plantilla aprobada.
+--  - `mensajes_estados_de_entrega`: tabla mensajes_estados (wamid, estado, error;
+--    select solo admin) y función registrar_estado_mensaje (solo service_role,
+--    el estado no retrocede). whatsapp-webhook la usa cuando el aviso no es de
+--    un recibo. mensajes_whatsapp y mensajes_estados, en supabase_realtime.
+--    Lo enviado antes de esto se queda en "enviado": sus avisos se descartaron.

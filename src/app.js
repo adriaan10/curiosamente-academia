@@ -12,7 +12,7 @@ import {
   conteoSemana, resumenEventos, rangoMovimientos, sumarDias, horaLocal
 } from './lib/movimientos.js';
 import {
-  primerNombre, limpiarVariable, rellenarPlantilla, parsearDestinatarios, sinTelefonosRepetidos, unirNombres, familiasDeAlumnos
+  primerNombre, limpiarVariable, rellenarPlantilla, unirNombres, familiasDeAlumnos
 } from './lib/mensajes.js';
 import { asisteEnDia, apuntadosEnDia, diasDeClase, normalizarDias, alternarDia } from './lib/clases.js';
 import {
@@ -46,6 +46,7 @@ const S = {
   talleresVista: null, // filtros de esa pantalla (ver estadoTalleres)
   plantillasMensajes: [], // plantillas de WhatsApp de la pestaña Mensajes (solo admin)
   mensajesEnviados: [],   // historial de esos mensajes
+  mensajesEstados: {},    // entregado / leído / fallido, por id de WhatsApp
   msg: null,              // estado de la pantalla Mensajes (ver msgEstado)
   actividad: [],      // registro de lo que hace cada profesor y no queda en otra tabla
   cambiosHorario: [],
@@ -106,6 +107,7 @@ function reiniciarEstadoSesion() {
   S.talleresVista = null;
   S.plantillasMensajes = [];
   S.mensajesEnviados = [];
+  S.mensajesEstados = {};
   S.msg = null;
   S.cambiosHorario = [];
   S.reactivaciones = [];
@@ -261,11 +263,26 @@ let timerRecargaTiempoReal = null;
 // abrirModal() en cuanto se abre CUALQUIER otro modal (ver más abajo).
 let avisoAbierto = null;
 
+let timerRecargaMensajes = null;
+function programarRecargaMensajes() {
+  if (timerRecargaMensajes) return;
+  timerRecargaMensajes = setTimeout(async () => {
+    timerRecargaMensajes = null;
+    await cargarMensajes();
+    if (S.vista === 'mensajes') pintarHistorialMensajes();
+  }, 1500);
+}
+
 function iniciarTiempoReal() {
   if (canalTiempoReal) return; // ya está en marcha, no crear otro canal duplicado
   let canal = S.sb.channel('cambios-academia');
   for (const tabla of TABLAS_TIEMPO_REAL) {
     canal = canal.on('postgres_changes', { event: '*', schema: 'public', table: tabla }, programarRecargaTiempoReal);
+  }
+  // Mensajes sueltos: solo se repinta su historial (no toda la app), para no
+  // quitar las marcas ni parar el vídeo mientras van llegando los "entregado".
+  for (const tabla of ['mensajes_whatsapp', 'mensajes_estados']) {
+    canal = canal.on('postgres_changes', { event: '*', schema: 'public', table: tabla }, programarRecargaMensajes);
   }
   // Aviso instantáneo de actualización: en cuanto se publica una versión
   // nueva se cambia esta fila (a mano, no desde la app), y todas las
@@ -489,15 +506,16 @@ async function cargarMovimientosCorrecciones() {
   S.recibosCorrecciones = data || [];
 }
 
-// Plantillas de WhatsApp y historial de la pestaña Mensajes (solo admin: la RLS
-// ya lo impide al resto). No están en el canal de tiempo real a propósito: se
-// recargan aquí al entrar y tras cada cambio/envío.
+// Plantillas de WhatsApp, historial de la pestaña Mensajes y cómo va cada envío
+// (solo admin: la RLS ya lo impide al resto).
 async function cargarMensajes() {
-  if (!S.profesor?.es_admin) { S.plantillasMensajes = []; S.mensajesEnviados = []; return; }
-  const [pl, hist] = await Promise.all([
+  if (!S.profesor?.es_admin) { S.plantillasMensajes = []; S.mensajesEnviados = []; S.mensajesEstados = {}; return; }
+  const [pl, hist, est] = await Promise.all([
     S.sb.from('mensajes_plantillas').select('*').order('orden'),
-    S.sb.from('mensajes_whatsapp').select('*').order('fecha', { ascending: false }).limit(100)
+    S.sb.from('mensajes_whatsapp').select('*').order('fecha', { ascending: false }).limit(600),
+    S.sb.from('mensajes_estados').select('*').order('actualizado_en', { ascending: false }).limit(1000)
   ]);
+  if (!est.error) S.mensajesEstados = Object.fromEntries((est.data || []).map(x => [x.wamid, x]));
   if (pl.error) avisar('Error cargando plantillas de mensajes: ' + pl.error.message, true);
   else S.plantillasMensajes = pl.data || [];
   if (hist.error) avisar('Error cargando mensajes enviados: ' + hist.error.message, true);
@@ -2429,12 +2447,12 @@ const normalizarBusqueda = (s) => apellidosNormalizados(String(s || ''));
 
 // Estado de la pantalla (se conserva al cambiar de pestaña y volver).
 function msgEstado() {
-  if (!S.msg) S.msg = { tipo: '', filtro: '', seleccion: new Set(), manual: '', reciboId: '', busquedaRecibo: '', importe: '', incluirPrincipal: true, telPrincipal: '' };
+  if (!S.msg) S.msg = { tipo: '', filtro: '', seleccion: new Set(), recibosSel: new Set() };
   return S.msg;
 }
 const plantillaDe = (tipo) => S.plantillasMensajes.find(p => p.tipo === tipo);
 const ICONOS_MENSAJE = {
-  felicitacion_navidad: '🎄', error_justificante_pago: '📤', recibo_importe_de_mas: '🔺', recibo_importe_de_menos: '🔻'
+  felicitacion_navidad: '🎄', recibo_enviado_por_error: '🚫', recibo_cantidad_incorrecta: '✏️', justificante_enviado_por_error: '↩️'
 };
 
 // "34612345678" -> "+34 612 345 678"
@@ -2444,110 +2462,69 @@ function telefonoBonito(t) {
 }
 
 // Los datos que lleva cada plantilla, en el orden de sus {{1}}, {{2}}…
-function variablesDeMensaje(pl, { nombreContacto, recibo, importeTexto }) {
+function variablesDeMensaje(pl, { nombreContacto, recibo }) {
   const nombre = primerNombre(nombreContacto);
-  let v;
-  if (recibo && pl.lleva_pdf) {
-    const alumnoMes = `${primerNombre(recibo.alumnos?.nombre || recibo.alumno_nombre, 'el alumno')}: ${conceptoSinProgenitor(recibo.concepto)}`;
-    v = pl.tipo === 'error_justificante_pago' ? [nombre, alumnoMes] : [nombre, alumnoMes, importeTexto];
-  } else {
-    v = [nombre];
-  }
+  const v = recibo
+    ? [nombre, `${primerNombre(recibo.alumnos?.nombre || recibo.alumno_nombre, 'el alumno')}: ${conceptoSinProgenitor(recibo.concepto)}`, `${formatoImporte(recibo.importe)}€`]
+    : [nombre];
   const n = Array.isArray(pl.variables) ? pl.variables.length : v.length;
   while (v.length < n) v.push('-');
   return v.slice(0, n).map(limpiarVariable);
 }
 
-// A quién se va a mandar, con los datos de cada uno ya preparados, y lo que
-// falte o sobre para poder enviar.
+// A quién se va a mandar (lo que esté marcado), con los datos de cada uno.
 function destinatariosDeMensaje() {
   const M = msgEstado();
   const pl = plantillaDe(M.tipo);
-  const res = { pl, lista: [], invalidos: [], problema: '', recibo: null, importeTexto: '' };
+  const res = { pl, lista: [], problema: '' };
   if (!pl) return res;
-  const manuales = parsearDestinatarios(M.manual);
-  res.invalidos = manuales.filter(x => !x.valido).map(x => x.original);
-
   if (pl.lleva_pdf) {
-    const r = S.recibos.find(x => x.id === M.reciboId);
-    res.recibo = r || null;
-    if (!r) { res.problema = 'Elige primero el recibo.'; return res; }
-    const importe = Number(String(M.importe).replace(',', '.'));
-    if (pl.tipo.startsWith('recibo_importe') && !(importe > 0)) res.problema = 'Escribe el importe correcto.';
-    res.importeTexto = importe > 0 ? `${formatoImporte(importe)}€` : '';
-    if (pl.tipo === 'error_justificante_pago' && r.estado !== 'pagado') {
-      res.problema = 'Este recibo no está cobrado, así que no hay justificante de pago que corregir.';
-    }
-    const base = { recibo: r, importeTexto: res.importeTexto };
-    if (M.incluirPrincipal) {
-      const tel = telefonoWa(M.telPrincipal);
-      if (tel) {
-        const nombre = destinatarioDeRecibo(r);
-        res.lista.push({ telefono: tel, nombre, variables: variablesDeMensaje(pl, { ...base, nombreContacto: nombre }), alumnoId: r.alumno_id, reciboId: r.id });
-      } else if (String(M.telPrincipal).trim()) res.invalidos.push(M.telPrincipal);
-    }
-    for (const m of manuales.filter(x => x.valido)) {
-      res.lista.push({ telefono: m.telefono, nombre: m.nombre, variables: variablesDeMensaje(pl, { ...base, nombreContacto: m.nombre }), alumnoId: r.alumno_id, reciboId: r.id });
+    // Cada recibo marcado es un mensaje, con su PDF (dos hermanos, dos mensajes).
+    for (const r of S.recibos.filter(x => M.recibosSel.has(x.id))) {
+      const telefono = telefonoWa(telefonoDeRecibo(r));
+      if (!telefono) continue;
+      const nombre = destinatarioDeRecibo(r);
+      res.lista.push({ telefono, nombre, recibo: r, variables: variablesDeMensaje(pl, { nombreContacto: nombre, recibo: r }), alumnoId: r.alumno_id, reciboId: r.id });
     }
   } else {
-    const { familias } = familiasDeAlumnos(S.alumnos);
-    for (const f of familias.filter(x => M.seleccion.has(x.telefono))) {
+    for (const f of familiasDeAlumnos(S.alumnos).familias.filter(x => M.seleccion.has(x.telefono))) {
       res.lista.push({
         telefono: f.telefono, nombre: f.contacto, variables: variablesDeMensaje(pl, { nombreContacto: f.contacto }),
         alumnoId: f.alumnoIds.length === 1 ? f.alumnoIds[0] : null, reciboId: null
       });
     }
-    for (const m of manuales.filter(x => x.valido)) {
-      res.lista.push({ telefono: m.telefono, nombre: m.nombre, variables: variablesDeMensaje(pl, { nombreContacto: m.nombre }), alumnoId: null, reciboId: null });
-    }
   }
-  res.lista = sinTelefonosRepetidos(res.lista);
-  if (!res.problema && !res.lista.length) res.problema = pl.lleva_pdf ? 'No hay ningún número al que enviar.' : 'Elige al menos una familia o escribe un número.';
+  if (!pl.activa) res.problema = '⏳ Este mensaje aún no está disponible.';
+  else if (pl.lleva_video && !pl.video_ruta) res.problema = 'Falta elegir el vídeo.';
   return res;
 }
 
-// ------- pintado
+// ------- pintado: elegir mensaje, ver cómo queda, marcar y enviar
 function renderMensajes() {
   if (!S.profesor?.es_admin) { S.vista = 'inicio'; renderInicio(); return; }
   const M = msgEstado();
-  const algunaActiva = S.plantillasMensajes.some(p => p.activa);
   document.getElementById('contenido').innerHTML = `
   <div class="msg-pagina">
-    <div class="msg-titulo">
-      <h2>💬 Mensajes por WhatsApp</h2>
-      <p class="ayuda">Felicitaciones y avisos sueltos a una o a muchas familias por WhatsApp.</p>
-    </div>
-    ${algunaActiva ? '' : `<div class="msg-aviso">
-      <strong>⏳ Todavía no se puede enviar nada.</strong>
-      Los mensajes se irán activando uno a uno cuando estén listos en WhatsApp.
-      Mientras tanto puedes prepararlo todo y ver cómo quedaría.
-    </div>`}
-
-    <h3 class="msg-paso"><span>1</span> ¿Qué quieres enviar?</h3>
+    <div class="msg-titulo"><h2>💬 Mensajes por WhatsApp</h2></div>
     <div class="msg-tipos">
       ${S.plantillasMensajes.map(p => `
-      <button class="msg-tipo ${M.tipo === p.tipo ? 'activo' : ''} ${p.activa ? '' : 'inactiva'}" data-msg-tipo="${e(p.tipo)}">
+      <button class="msg-tipo ${M.tipo === p.tipo ? 'activo' : ''}" data-msg-tipo="${e(p.tipo)}" title="${e(p.descripcion)}">
         <span class="msg-tipo-icono">${ICONOS_MENSAJE[p.tipo] || '💬'}</span>
         <strong>${e(p.titulo)}</strong>
-        <span class="msg-tipo-desc">${e(p.descripcion)}</span>
-        <span class="msg-tipo-pie">
-          <span class="chip ${p.activa ? 'activo' : 'envio-no'}">${p.activa ? '✅ Disponible' : '⏳ Aún no disponible'}</span>
-          ${p.lleva_pdf ? '<span class="chip baja">📎 lleva PDF</span>' : '<span class="chip baja">📣 varios números</span>'}
-        </span>
+        ${p.activa ? '' : '<small>Aún no disponible</small>'}
       </button>`).join('') || '<div class="vacio">No hay tipos de mensaje configurados.</div>'}
     </div>
 
-    <div id="msg-formulario">${M.tipo && plantillaDe(M.tipo) ? '' : '<p class="ayuda msg-elige">👆 Elige un tipo de mensaje para empezar.</p>'}</div>
+    <div id="msg-formulario">${M.tipo && plantillaDe(M.tipo) ? '' : '<p class="ayuda msg-elige">👆 Elige qué quieres enviar.</p>'}</div>
 
-    <details class="msg-desplegable" id="msg-det-historial">
-      <summary>🕘 Mensajes enviados <small>(${S.mensajesEnviados.length})</small></summary>
+    <section class="msg-historial">
+      <h3 class="msg-subtitulo">Mensajes enviados</h3>
       <div id="msg-historial"></div>
-    </details>
+    </section>
   </div>`;
 
   document.querySelectorAll('[data-msg-tipo]').forEach(b => b.onclick = () => {
-    M.tipo = b.dataset.msgTipo; M.seleccion = new Set(); M.manual = ''; M.reciboId = ''; M.busquedaRecibo = '';
-    M.importe = ''; M.incluirPrincipal = true; M.telPrincipal = '';
+    M.tipo = b.dataset.msgTipo; M.filtro = ''; M.seleccion = new Set(); M.recibosSel = new Set();
     renderMensajes();
   });
   pintarFormularioMensaje();
@@ -2559,185 +2536,219 @@ function pintarFormularioMensaje() {
   const M = msgEstado();
   const pl = plantillaDe(M.tipo);
   if (!cont || !pl) return;
-
-  const cuerpoPaso2 = pl.lleva_pdf ? `
-    <label class="msg-etq">Busca el recibo
-      <input id="msg-busca-recibo" type="search" placeholder="Nombre del alumno, número de recibo o mes…" value="${e(M.busquedaRecibo)}">
-    </label>
-    <div id="msg-recibos"></div>
-    <div id="msg-recibo-elegido"></div>` : `
-    <div class="msg-fila-cab">
-      <input id="msg-filtro" type="search" placeholder="Buscar familia o alumno…" value="${e(M.filtro)}">
-      <button class="btn chico" id="msg-todas">Todas</button>
-      <button class="btn chico liso" id="msg-ninguna">Ninguna</button>
-      <span class="flex1"></span>
-      <span class="msg-contador" id="msg-contador-sel"></span>
-    </div>
-    <div class="msg-familias" id="msg-lista"></div>
-    <p class="ayuda" id="msg-sin-tel"></p>`;
+  // "Marcar todas" solo en las felicitaciones: un aviso de error a todo el
+  // mundo de un toque sería demasiado fácil de mandar sin querer.
+  const conTodas = !pl.lleva_pdf && pl.categoria === 'marketing';
 
   cont.innerHTML = `
-    <h3 class="msg-paso"><span>2</span> ¿A quién?</h3>
-    <div class="msg-caja">
-      ${cuerpoPaso2}
-      <label class="msg-etq">${pl.lleva_pdf ? 'Enviarlo también a otros números' : 'Otros números'} <small>(opcional · uno por línea, con el nombre detrás si quieres: 612 34 56 78 María)</small>
-        <textarea id="msg-manual" rows="3" placeholder="612 34 56 78 María&#10;623 45 67 89">${e(M.manual)}</textarea>
-      </label>
-      <p class="ayuda" id="msg-invalidos"></p>
-    </div>
-    <h3 class="msg-paso"><span>3</span> Revisa y envía</h3>
-    <div class="msg-caja" id="msg-resumen"></div>`;
+    <div class="msg-dos">
+      <section class="msg-caja">
+        <h3 class="msg-subtitulo">${pl.lleva_pdf ? 'Marca el recibo' : 'Marca a quién'}</h3>
+        <input id="msg-filtro" type="search" placeholder="${pl.lleva_pdf ? 'Buscar alumno o recibo…' : 'Buscar alumno o familia…'}" value="${e(M.filtro)}">
+        <div class="msg-fila-cab">
+          ${conTodas ? '<button class="btn chico" id="msg-todas">Marcar todas</button>' : ''}
+          <button class="btn chico liso" id="msg-ninguna">Quitar marcas</button>
+          <span class="flex1"></span>
+          <span class="msg-contador" id="msg-contador-sel"></span>
+        </div>
+        <div class="msg-familias" id="msg-lista"></div>
+        <p class="ayuda" id="msg-sin-tel"></p>
+      </section>
+      <aside class="msg-caja msg-vista">
+        <h3 class="msg-subtitulo">Así se ve el mensaje</h3>
+        <div class="msg-chat">
+          <div class="msg-burbuja">
+            ${pl.lleva_video ? `<video id="msg-video-ver" controls playsinline preload="metadata" ${pl.video_ruta ? '' : 'hidden'}></video>` : ''}
+            ${pl.lleva_pdf ? '<div class="msg-pdf" id="msg-pdf-nombre">📄 recibo.pdf</div>' : ''}
+            ${pl.titulo_mensaje ? `<div class="msg-cabecera">${e(pl.titulo_mensaje)}</div>` : ''}
+            <div class="msg-texto" id="msg-texto"></div>
+            ${pl.pie ? `<div class="msg-pie">${e(pl.pie)}</div>` : ''}
+          </div>
+        </div>
+        ${pl.lleva_video ? `<div class="msg-video-pie">
+          <label class="btn chico liso msg-video-boton">${pl.video_ruta ? 'Cambiar vídeo' : 'Elegir vídeo'}<input type="file" id="msg-video-file" accept="video/mp4" hidden></label>
+          <span class="ayuda" id="msg-video-estado">${pl.video_ruta ? 'Cargando el vídeo…' : ''}</span>
+        </div>` : ''}
+        <p class="msg-problema" id="msg-problema"></p>
+        <button class="btn primario msg-boton-enviar" id="msg-enviar" disabled>Enviar</button>
+      </aside>
+    </div>`;
 
-  const refrescar = () => { pintarListaMensaje(); pintarResumenMensaje(); };
-  const manual = document.getElementById('msg-manual');
-  manual.oninput = () => { M.manual = manual.value; pintarResumenMensaje(); };
-
-  if (pl.lleva_pdf) {
-    const busca = document.getElementById('msg-busca-recibo');
-    busca.oninput = () => { M.busquedaRecibo = busca.value; pintarListaMensaje(); };
-  } else {
-    const filtro = document.getElementById('msg-filtro');
-    filtro.oninput = () => { M.filtro = filtro.value; pintarListaMensaje(); };
-    document.getElementById('msg-todas').onclick = () => {
-      familiasDeAlumnos(S.alumnos).familias.forEach(f => M.seleccion.add(f.telefono)); refrescar();
-    };
-    document.getElementById('msg-ninguna').onclick = () => { M.seleccion = new Set(); refrescar(); };
-  }
-  refrescar();
+  const filtro = document.getElementById('msg-filtro');
+  filtro.oninput = () => { M.filtro = filtro.value; pintarListaMensaje(); };
+  const todas = document.getElementById('msg-todas');
+  if (todas) todas.onclick = () => {
+    familiasDeAlumnos(S.alumnos).familias.forEach(f => M.seleccion.add(f.telefono));
+    pintarListaMensaje(); pintarResumenMensaje();
+  };
+  document.getElementById('msg-ninguna').onclick = () => {
+    M.seleccion = new Set(); M.recibosSel = new Set();
+    pintarListaMensaje(); pintarResumenMensaje();
+  };
+  document.getElementById('msg-enviar').onclick = () => enviarLoteMensajes();
+  pintarListaMensaje();
+  pintarResumenMensaje();
+  pintarVideoMensaje();
 }
 
-// La lista del paso 2: familias con casilla (mensajes a muchos) o recibos
-// para elegir uno (mensajes con PDF).
+// El vídeo de la cabecera (felicitaciones): se guarda una vez para todos los
+// administradores en el almacén privado "mensajes" y lo añade el servidor al
+// enviar. Solo se carga al elegir el mensaje, no al marcar familias.
+async function pintarVideoMensaje() {
+  const pl = plantillaDe(msgEstado().tipo);
+  const archivo = document.getElementById('msg-video-file');
+  if (!pl?.lleva_video || !archivo) return;
+  const estado = document.getElementById('msg-video-estado');
+  archivo.onchange = async () => {
+    const f = archivo.files[0];
+    if (!f) return;
+    if (f.type !== 'video/mp4') return avisar('El vídeo tiene que ser un archivo MP4.', true);
+    if (f.size > 16 * 1024 * 1024) return avisar('El vídeo pesa más de 16 MB, que es lo máximo que admite WhatsApp.', true);
+    estado.textContent = 'Subiendo el vídeo…';
+    const ruta = `video/${pl.tipo}-${Date.now()}.mp4`;
+    const { error } = await S.sb.storage.from('mensajes').upload(ruta, f, { contentType: 'video/mp4' });
+    if (error) { estado.textContent = ''; return avisar('No se pudo subir el vídeo: ' + error.message, true); }
+    const { error: e2 } = await S.sb.from('mensajes_plantillas')
+      .update({ video_ruta: ruta, video_media_id: null, video_media_en: null }).eq('tipo', pl.tipo);
+    if (e2) return avisar('No se pudo guardar el vídeo: ' + e2.message, true);
+    await cargarMensajes();
+    if (S.vista === 'mensajes') renderMensajes();
+    avisar('Vídeo guardado.');
+  };
+  if (!pl.video_ruta) return;
+  const { data, error } = await S.sb.storage.from('mensajes').createSignedUrl(pl.video_ruta, 3600);
+  if (error || !data?.signedUrl) { estado.textContent = 'No se pudo cargar la vista previa del vídeo.'; return; }
+  const ver = document.getElementById('msg-video-ver');
+  if (ver) { ver.src = data.signedUrl; estado.textContent = ''; }
+}
+
+// La lista con casillas: familias, o recibos en los mensajes que llevan PDF.
 function pintarListaMensaje() {
   const M = msgEstado();
   const pl = plantillaDe(M.tipo);
-  if (!pl) return;
+  const lista = document.getElementById('msg-lista');
+  if (!pl || !lista) return;
+  const q = normalizarBusqueda(M.filtro);
+  const fila = (clave, marcada, titulo, detalle, derecha, sinTel) => `
+    <label class="msg-familia ${sinTel ? 'sin-tel' : ''}">
+      <input type="checkbox" data-msg-marca="${e(clave)}" ${marcada ? 'checked' : ''} ${sinTel ? 'disabled' : ''}>
+      <span class="msg-familia-quien"><span class="msg-familia-nombre">${e(titulo)}</span>${detalle ? `<span>${e(detalle)}</span>` : ''}</span>
+      <small>${e(derecha)}</small>
+    </label>`;
+  let filas = '';
+  let sinTelefono = [];
   if (pl.lleva_pdf) {
-    const caja = document.getElementById('msg-recibos');
-    if (!caja) return;
-    const q = normalizarBusqueda(M.busquedaRecibo);
-    const lista = S.recibos
+    const coinciden = S.recibos
       .filter(r => !q || normalizarBusqueda(`${r.alumnos?.nombre || r.alumno_nombre || ''} R-${String(r.referencia).padStart(5, '0')} ${r.concepto}`).includes(q))
-      .slice().sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
-      .slice(0, 8);
-    caja.innerHTML = lista.length ? `<div class="msg-recibos">${lista.map(r => `
-      <button class="msg-recibo ${M.reciboId === r.id ? 'activo' : ''}" data-msg-recibo="${r.id}">
-        <strong>${e(r.alumnos?.nombre || r.alumno_nombre || '')}</strong>
-        <span>R-${String(r.referencia).padStart(5, '0')} · ${e(r.concepto)} · ${formatoImporte(r.importe)}€</span>
-        <span class="chip ${r.estado === 'pagado' ? 'pagado' : 'pendiente'}">${r.estado === 'pagado' ? 'cobrado' : 'pendiente'}</span>
-      </button>`).join('')}</div>` : '<p class="ayuda">No hay ningún recibo que coincida.</p>';
-    caja.querySelectorAll('[data-msg-recibo]').forEach(b => b.onclick = () => {
-      const r = S.recibos.find(x => x.id === b.dataset.msgRecibo);
-      M.reciboId = r.id;
-      M.importe = String(r.importe).replace('.', ',');
-      M.telPrincipal = telefonoDeRecibo(r) || '';
-      M.incluirPrincipal = true;
-      pintarListaMensaje();
-      pintarResumenMensaje();
-    });
-    pintarReciboElegido();
+      .slice().sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+    // Los marcados no desaparecen aunque se busque otra cosa.
+    const marcados = S.recibos.filter(r => M.recibosSel.has(r.id));
+    filas = [...marcados, ...coinciden.filter(r => !M.recibosSel.has(r.id)).slice(0, 30)].map(r => {
+      const tel = telefonoWa(telefonoDeRecibo(r));
+      return fila(r.id, M.recibosSel.has(r.id), r.alumnos?.nombre || r.alumno_nombre || '',
+        `R-${String(r.referencia).padStart(5, '0')} · ${r.concepto} · ${formatoImporte(r.importe)}€ · ${r.estado === 'pagado' ? 'cobrado' : 'pendiente'}`,
+        tel ? telefonoBonito(tel) : 'sin teléfono', !tel);
+    }).join('');
   } else {
-    const lista = document.getElementById('msg-lista');
-    if (!lista) return;
-    const { familias, sinTelefono } = familiasDeAlumnos(S.alumnos);
-    const q = normalizarBusqueda(M.filtro);
-    const visibles = familias.filter(f => !q || normalizarBusqueda(`${f.etiqueta} ${f.contacto}`).includes(q))
-      .sort((a, b) => a.etiqueta.localeCompare(b.etiqueta));
-    lista.innerHTML = visibles.length ? visibles.map(f => `
-      <label class="msg-familia">
-        <input type="checkbox" data-msg-fam="${f.telefono}" ${M.seleccion.has(f.telefono) ? 'checked' : ''}>
-        <span class="msg-familia-nombre">${e(f.etiqueta)}</span>
-        <small>${f.contacto ? `${e(f.contacto)} · ` : ''}${e(telefonoBonito(f.telefono))}</small>
-      </label>`).join('') : '<p class="ayuda">Ninguna familia coincide.</p>';
-    lista.querySelectorAll('[data-msg-fam]').forEach(c => c.onchange = () => {
-      if (c.checked) M.seleccion.add(c.dataset.msgFam); else M.seleccion.delete(c.dataset.msgFam);
-      pintarResumenMensaje();
-    });
-    const cont = document.getElementById('msg-contador-sel');
-    if (cont) cont.textContent = `${M.seleccion.size} de ${familias.length} familias`;
-    const sin = document.getElementById('msg-sin-tel');
-    if (sin) sin.textContent = sinTelefono.length
-      ? `⚠ Sin teléfono válido (no se les puede escribir): ${unirNombres(sinTelefono)}.` : '';
+    const datos = familiasDeAlumnos(S.alumnos);
+    sinTelefono = datos.sinTelefono;
+    filas = datos.familias
+      .filter(f => !q || normalizarBusqueda(`${f.etiqueta} ${f.contacto}`).includes(q))
+      .sort((a, b) => a.etiqueta.localeCompare(b.etiqueta))
+      .map(f => fila(f.telefono, M.seleccion.has(f.telefono), f.etiqueta, f.contacto && f.contacto !== f.etiqueta ? f.contacto : '', telefonoBonito(f.telefono), false))
+      .join('');
   }
+  const arriba = lista.scrollTop;
+  lista.innerHTML = filas || '<p class="ayuda">No hay nadie con esa búsqueda.</p>';
+  lista.scrollTop = arriba;
+  const marcas = pl.lleva_pdf ? M.recibosSel : M.seleccion;
+  lista.querySelectorAll('[data-msg-marca]').forEach(c => c.onchange = () => {
+    if (c.checked) marcas.add(c.dataset.msgMarca); else marcas.delete(c.dataset.msgMarca);
+    pintarResumenMensaje();
+  });
+  document.getElementById('msg-sin-tel').textContent = sinTelefono.length
+    ? `⚠ Sin teléfono válido (no se les puede escribir): ${unirNombres(sinTelefono)}.` : '';
 }
 
-// El recibo elegido: a quién va, con qué teléfono y el importe correcto.
-function pintarReciboElegido() {
-  const M = msgEstado();
-  const pl = plantillaDe(M.tipo);
-  const caja = document.getElementById('msg-recibo-elegido');
-  if (!caja || !pl?.lleva_pdf) return;
-  const r = S.recibos.find(x => x.id === M.reciboId);
-  if (!r) { caja.innerHTML = ''; return; }
-  const pideImporte = pl.tipo.startsWith('recibo_importe');
-  caja.innerHTML = `
-  <div class="msg-elegido">
-    <div class="msg-elegido-cab">📎 Recibo <strong>R-${String(r.referencia).padStart(5, '0')}</strong> de <strong>${e(r.alumnos?.nombre || r.alumno_nombre || '')}</strong>
-      · se adjunta el PDF ${r.estado === 'pagado' ? 'con el sello PAGADO' : 'del recibo'}.</div>
-    <div class="grid2">
-      <label class="msg-etq">Teléfono de ${e(primerNombre(destinatarioDeRecibo(r), 'la familia'))}
-        <input id="msg-tel-principal" value="${e(M.telPrincipal)}" placeholder="612 34 56 78">
-      </label>
-      ${pideImporte ? `<label class="msg-etq">Importe correcto (€)
-        <input id="msg-importe" inputmode="decimal" value="${e(M.importe)}" placeholder="60">
-      </label>` : '<div></div>'}
-    </div>
-    <label class="msg-check"><input type="checkbox" id="msg-incluir-principal" ${M.incluirPrincipal ? 'checked' : ''}> Enviárselo a este número</label>
-  </div>`;
-  document.getElementById('msg-tel-principal').oninput = (ev) => { M.telPrincipal = ev.target.value; pintarResumenMensaje(); };
-  document.getElementById('msg-incluir-principal').onchange = (ev) => { M.incluirPrincipal = ev.target.checked; pintarResumenMensaje(); };
-  const imp = document.getElementById('msg-importe');
-  if (imp) imp.oninput = () => { M.importe = imp.value; pintarResumenMensaje(); };
-}
-
-// El paso 3: vista previa del mensaje, cuántos van y el botón.
+// Lo que cambia al marcar: el texto de la vista previa, la cuenta y el botón.
 function pintarResumenMensaje() {
-  const caja = document.getElementById('msg-resumen');
-  if (!caja) return;
-  const M = msgEstado();
+  const boton = document.getElementById('msg-enviar');
+  if (!boton) return;
   const d = destinatariosDeMensaje();
   const pl = d.pl;
   if (!pl) return;
-  const ejemplo = d.lista[0]?.variables || (pl.ejemplos || []);
   const n = d.lista.length;
-  const bloqueado = !pl.activa || Boolean(d.problema) || !n;
-  const inv = document.getElementById('msg-invalidos');
-  if (inv) inv.textContent = d.invalidos.length ? `⚠ Estos números no valen y se saltan: ${d.invalidos.join(', ')}.` : '';
-  caja.innerHTML = `
-    <div class="msg-previa-cab">Así lo verá ${n ? (n === 1 ? 'quien lo reciba' : 'cada familia') : 'quien lo reciba'}${d.lista[0] ? '' : ' <small>(con datos de ejemplo)</small>'}:</div>
-    <div class="msg-burbuja">
-      ${pl.lleva_pdf ? `<div class="msg-pdf">📄 ${d.recibo ? `Recibo_${e((d.recibo.alumnos?.nombre || d.recibo.alumno_nombre || '').replace(/\s+/g, '_'))}.pdf` : 'recibo.pdf'}</div>` : ''}
-      <div class="msg-texto">${e(rellenarPlantilla(pl.cuerpo, ejemplo))}</div>
-    </div>
-    <div class="msg-enviar">
-      <div>
-        <strong>${n} número${n === 1 ? '' : 's'}</strong>
-        ${d.problema ? `<div class="msg-problema">${e(d.problema)}</div>` : ''}
-        ${!pl.activa ? `<div class="msg-problema">⏳ Este mensaje aún no está disponible: se activará cuando esté listo.</div>` : ''}
-      </div>
-      <button class="btn primario" id="msg-enviar" ${bloqueado ? 'disabled' : ''}>${pl.activa ? 'Enviar ahora' : 'Aún no disponible'}</button>
-    </div>`;
-  const b = document.getElementById('msg-enviar');
-  if (b) b.onclick = () => enviarLoteMensajes();
+  const primero = d.lista[0];
+  document.getElementById('msg-texto').textContent = rellenarPlantilla(pl.cuerpo, primero?.variables || pl.ejemplos || []);
+  const pdf = document.getElementById('msg-pdf-nombre');
+  if (pdf) pdf.textContent = primero?.recibo
+    ? `📄 Recibo_${(primero.recibo.alumnos?.nombre || primero.recibo.alumno_nombre || '').replace(/\s+/g, '_')}.pdf` : '📄 recibo.pdf';
+  const cuantos = pl.lleva_pdf ? `${n} recibo${n === 1 ? '' : 's'}` : `${n} familia${n === 1 ? '' : 's'}`;
+  document.getElementById('msg-contador-sel').textContent = n ? `${cuantos} marcad${pl.lleva_pdf ? 'o' : 'a'}${n === 1 ? '' : 's'}` : '';
+  document.getElementById('msg-problema').textContent = d.problema;
+  boton.disabled = Boolean(d.problema) || !n;
+  boton.textContent = !n ? (pl.lleva_pdf ? 'Marca un recibo' : 'Marca a quién enviarlo') : `📤 Enviar a ${pl.lleva_pdf ? (n === 1 ? '1 número' : `${n} números`) : cuantos}`;
 }
 
+// Por qué no llegó, en cristiano (códigos de error de WhatsApp).
+const MOTIVOS_WHATSAPP = {
+  131026: 'WhatsApp no ha podido entregarlo: revisa el número (puede que no tenga WhatsApp o que lo tenga sin actualizar).',
+  131049: 'Meta no lo ha entregado por su límite de mensajes de publicidad: prueba otro día.',
+  131050: 'Esta persona ha pedido no recibir mensajes de promoción.',
+  131053: 'WhatsApp no ha podido procesar el archivo adjunto.'
+};
+// Cómo va cada mensaje: 'enviado', 'entregado', 'leido' o 'error'.
+function entregaDeMensaje(m) {
+  if (m.estado === 'error') return { clave: 'error', motivo: m.error || '' };
+  const x = S.mensajesEstados[m.whatsapp_message_id];
+  if (x?.estado !== 'fallido') return { clave: x?.estado || 'enviado', motivo: '' };
+  const err = x.error?.[0];
+  return { clave: 'error', motivo: MOTIVOS_WHATSAPP[err?.code] || err?.title || 'WhatsApp no ha podido entregarlo.' };
+}
+const CHIP_ENTREGA = {
+  enviado: '<span class="chip envio-si">✓ Enviado</span>',
+  entregado: '<span class="chip envio-si">✓✓ Entregado</span>',
+  leido: '<span class="chip wa-leido">✓✓ Leído</span>',
+  error: '<span class="chip pendiente">⚠ No se ha podido enviar</span>'
+};
+
+// El historial, separado por mensaje: cuántos van leídos y cuáles han fallado.
 function pintarHistorialMensajes() {
   const cont = document.getElementById('msg-historial');
   if (!cont) return;
-  if (!S.mensajesEnviados.length) { cont.innerHTML = '<p class="ayuda">Todavía no se ha enviado ningún mensaje desde aquí.</p>'; return; }
-  cont.innerHTML = `<div class="tabla-wrap"><table>
-    <thead><tr><th>Cuándo</th><th>Mensaje</th><th>Para</th><th>Estado</th><th>Quién</th></tr></thead>
-    <tbody>${S.mensajesEnviados.map(m => {
-      const pl = plantillaDe(m.tipo);
-      const f = new Date(m.fecha);
+  const M = msgEstado();
+  // La primera vez salen abiertos los que tienen envíos; luego, como se dejen.
+  if (!M.abiertos && S.mensajesEnviados.length) M.abiertos = new Set(S.mensajesEnviados.map(m => m.tipo));
+  cont.innerHTML = S.plantillasMensajes.map(pl => {
+    const suyos = S.mensajesEnviados.filter(m => m.tipo === pl.tipo).map(m => ({ m, ent: entregaDeMensaje(m) }));
+    const chip = (clave, clase, uno, varios) => {
+      const n = suyos.filter(x => x.ent.clave === clave).length;
+      return n ? `<span class="chip ${clase}">${n} ${n === 1 ? uno : varios}</span>` : '';
+    };
+    const resumen = suyos.length
+      ? chip('leido', 'wa-leido', 'leído', 'leídos') + chip('entregado', 'envio-si', 'entregado sin leer', 'entregados sin leer')
+        + chip('enviado', 'envio-si', 'enviado', 'enviados') + chip('error', 'pendiente', 'con error', 'con error')
+      : '<span class="ayuda">Todavía no se ha enviado</span>';
+    const filas = suyos.map(({ m, ent }) => {
       const quien = S.profesores.find(p => p.id === m.profesor_id)?.nombre || '';
-      return `<tr>
-        <td>${f.toLocaleDateString('es-ES')} ${horaLocal(m.fecha)}</td>
-        <td>${e(pl?.titulo || m.tipo)}</td>
-        <td>${e(m.nombre || '')} <small>${e(telefonoBonito(m.telefono))}</small></td>
-        <td>${m.estado === 'enviado' ? '<span class="chip pagado">enviado</span>' : `<span class="chip pendiente" title="${e(m.error || '')}">error</span>`}</td>
-        <td>${e(quien)}</td></tr>`;
-    }).join('')}</tbody></table></div>`;
+      const nombre = S.alumnos.find(a => a.id === m.alumno_id)?.nombre || m.nombre || 'Sin nombre';
+      const cuando = `${new Date(m.fecha).toLocaleDateString('es-ES', { day: 'numeric', month: 'short' })} ${horaLocal(m.fecha)}`;
+      return `<div class="msg-envio ${ent.clave}">
+        <span class="msg-envio-quien"><strong>${e(nombre)}</strong>
+          <small>${e(telefonoBonito(m.telefono))} · ${e(cuando)}${quien ? ` · ${e(quien)}` : ''}</small>
+          ${ent.motivo ? `<em>${e(ent.motivo)}</em>` : ''}</span>
+        ${CHIP_ENTREGA[ent.clave]}
+      </div>`;
+    }).join('');
+    return `<details class="msg-grupo" data-msg-grupo="${e(pl.tipo)}" ${M.abiertos?.has(pl.tipo) ? 'open' : ''}>
+      <summary><span class="msg-grupo-nombre">${ICONOS_MENSAJE[pl.tipo] || '💬'} ${e(pl.titulo)}</span><span class="msg-grupo-resumen">${resumen}</span></summary>
+      ${suyos.length ? `<div class="msg-envios">${filas}</div>` : ''}
+    </details>`;
+  }).join('') + '<p class="ayuda">«Leído» solo sale si esa persona tiene activadas las confirmaciones de lectura.</p>';
+  cont.querySelectorAll('[data-msg-grupo]').forEach(d => d.ontoggle = () => {
+    if (!M.abiertos) M.abiertos = new Set();
+    if (d.open) M.abiertos.add(d.dataset.msgGrupo); else M.abiertos.delete(d.dataset.msgGrupo);
+  });
 }
 
 // ------- envío
@@ -2771,17 +2782,11 @@ async function textoErrorFuncion(error) {
 async function enviarLoteMensajes() {
   const d = destinatariosDeMensaje();
   const pl = d.pl;
-  if (!pl || !pl.activa || d.problema || !d.lista.length) return;
+  if (!pl || d.problema || !d.lista.length) return;
   const n = d.lista.length;
   const aviso = pl.categoria === 'marketing'
     ? ' Es un mensaje de felicitación/promoción: envíalo solo a familias que han aceptado recibir mensajes de la academia.' : '';
   if (!(await confirmarAccion(`Vas a enviar «${pl.titulo}» a ${n} número${n === 1 ? '' : 's'}.${aviso} No se puede deshacer.`))) return;
-
-  let pdf = null;
-  if (pl.lleva_pdf) {
-    try { pdf = await pdfDeReciboParaMensaje(d.recibo, d.recibo.estado === 'pagado'); }
-    catch (err) { return avisar('No se pudo preparar el PDF: ' + err.message, true); }
-  }
 
   let cancelado = false;
   abrirModal(`
@@ -2798,6 +2803,8 @@ async function enviarLoteMensajes() {
     document.getElementById('msg-prog-barra').style.width = `${Math.round((i / n) * 100)}%`;
     let res;
     try {
+      // Con PDF, cada destinatario lleva el de SU recibo.
+      const pdf = pl.lleva_pdf ? await pdfDeReciboParaMensaje(dst.recibo, dst.recibo.estado === 'pagado') : null;
       const { data, error } = await S.sb.functions.invoke('enviar-mensaje', {
         body: { tipo: pl.tipo, telefono: dst.telefono, variables: dst.variables, ...(pdf ? { pdfBase64: pdf.base64, nombreArchivo: pdf.nombreArchivo } : {}) }
       });
@@ -2828,7 +2835,11 @@ async function enviarLoteMensajes() {
       detalle: `${pl.titulo} · ${ok} enviado${ok === 1 ? '' : 's'}${fallos.length ? `, ${fallos.length} con error` : ''}`, importe: null
     });
   }
+  // Lo marcado se quita, para no mandarlo dos veces sin querer.
+  msgEstado().seleccion = new Set();
+  msgEstado().recibosSel = new Set();
   await cargarMensajes();
+  if (S.vista === 'mensajes') renderMensajes();
 
   const sinEnviar = n - resultados.length;
   abrirModal(`
@@ -2837,7 +2848,7 @@ async function enviarLoteMensajes() {
     ${fallos.length ? `<ul class="detalle-alumnos" style="columns:1">${fallos.map(f => `<li>${e(f.dst.nombre || telefonoBonito(f.dst.telefono))} <small>${e(telefonoBonito(f.dst.telefono))}</small><br><small>${e(f.res.error)}</small></li>`).join('')}</ul>` : ''}
     <p class="ayuda">«Enviado» significa que WhatsApp ha aceptado el mensaje; si el número no tiene WhatsApp no llegará aunque salga aquí.</p>
     <div class="pie-modal"><button class="btn primario" id="msg-fin">Cerrar</button></div>`);
-  document.getElementById('msg-fin').onclick = () => { cerrarModal(); if (S.vista === 'mensajes') renderMensajes(); };
+  document.getElementById('msg-fin').onclick = cerrarModal;
 }
 
 // ------------------------------------------------------------ talleres

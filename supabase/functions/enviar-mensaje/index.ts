@@ -83,6 +83,36 @@ async function subirPdf(token: string, phoneId: string, pdfBase64: string, nombr
   return datos.id as string;
 }
 
+// El vídeo de la cabecera (p. ej. la felicitación): está en el almacén privado
+// "mensajes" y se sube a WhatsApp UNA vez; el identificador que devuelve Meta se
+// guarda en la plantilla y sirve para todos los envíos (caduca a los 30 días,
+// por eso se renueva a los 25). Subirlo así, en vez de pasar un enlace, hace que
+// un vídeo que Meta no acepte falle aquí y se vea, y no en silencio al enviar.
+type Video = { video_ruta: string | null; video_media_id: string | null; video_media_en: string | null };
+async function videoDeCabecera(
+  quien: { token: string; url: string; anon: string }, waToken: string, phoneId: string, tipo: string, v: Video
+): Promise<string> {
+  const reciente = v.video_media_en && Date.now() - Date.parse(v.video_media_en) < 25 * 24 * 3600 * 1000;
+  if (v.video_media_id && reciente) return v.video_media_id;
+  if (!v.video_ruta) throw new Error('Falta adjuntar el vídeo de este mensaje');
+  const permisos = { Authorization: `Bearer ${quien.token}`, apikey: quien.anon };
+  const bajada = await fetch(`${quien.url}/storage/v1/object/authenticated/mensajes/${encodeURI(v.video_ruta)}`, { headers: permisos });
+  if (!bajada.ok) throw new Error('No se pudo leer el vídeo guardado: vuelve a adjuntarlo');
+  const form = new FormData();
+  form.append('messaging_product', 'whatsapp');
+  form.append('type', 'video/mp4');
+  form.append('file', new Blob([await bajada.arrayBuffer()], { type: 'video/mp4' }), 'video.mp4');
+  const r = await fetch(`${API}/${phoneId}/media`, { method: 'POST', headers: { Authorization: `Bearer ${waToken}` }, body: form });
+  const datos = await r.json();
+  if (!r.ok) throw new Error(datos?.error?.message || 'No se pudo subir el vídeo a WhatsApp');
+  // Si no se pudiera anotar, solo significa que el siguiente envío lo sube otra vez.
+  await fetch(`${quien.url}/rest/v1/mensajes_plantillas?tipo=eq.${encodeURIComponent(tipo)}`, {
+    method: 'PATCH', headers: { ...permisos, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ video_media_id: datos.id, video_media_en: new Date().toISOString() })
+  });
+  return datos.id as string;
+}
+
 async function consultarPlantillas() {
   const token = Deno.env.get('WHATSAPP_TOKEN');
   if (!token) return respuesta({ ok: false, error: 'WhatsApp no está configurado en el servidor' }, 503);
@@ -158,9 +188,9 @@ Deno.serve(async (req) => {
 
   if (!p.tipo) return respuesta({ ok: false, error: 'Falta el tipo de mensaje' }, 400);
 
-  // La plantilla: nombre en Meta, idioma, si lleva PDF, cuántos datos y si está activa.
+  // La plantilla: nombre en Meta, idioma, si lleva PDF o vídeo, cuántos datos y si está activa.
   const rp = await fetch(
-    `${quien.url}/rest/v1/mensajes_plantillas?tipo=eq.${encodeURIComponent(p.tipo)}&select=nombre_meta,idioma,activa,lleva_pdf,variables`,
+    `${quien.url}/rest/v1/mensajes_plantillas?tipo=eq.${encodeURIComponent(p.tipo)}&select=nombre_meta,idioma,activa,lleva_pdf,variables,lleva_video,video_ruta,video_media_id,video_media_en`,
     { headers: { Authorization: `Bearer ${quien.token}`, apikey: quien.anon } }
   );
   if (!rp.ok) return respuesta({ ok: false, error: 'No se pudo leer la plantilla' }, 500);
@@ -195,6 +225,10 @@ Deno.serve(async (req) => {
       const nombreArchivo = p.nombreArchivo || 'documento.pdf';
       const mediaId = await subirPdf(token, phoneId, p.pdfBase64 as string, nombreArchivo);
       componentes.push({ type: 'header', parameters: [{ type: 'document', document: { id: mediaId, filename: nombreArchivo } }] });
+    }
+    if (plantilla.lleva_video) {
+      const videoId = await videoDeCabecera(quien, token, phoneId, p.tipo, plantilla);
+      componentes.push({ type: 'header', parameters: [{ type: 'video', video: { id: videoId } }] });
     }
     if (esperadas > 0) {
       componentes.push({ type: 'body', parameters: variables.map((v) => ({ type: 'text', text: limpiarVariable(v) })) });

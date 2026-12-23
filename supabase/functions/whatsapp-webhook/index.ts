@@ -1,6 +1,8 @@
 // Recibe los avisos de estado de WhatsApp (entregado, leído, fallido) y los
 // guarda en la fila de recibos correspondiente, para que en la pestaña
-// Recibos se vea sin tener que preguntar a nadie si de verdad llegó.
+// Recibos se vea sin tener que preguntar a nadie si de verdad llegó. Los que
+// no son de un recibo (mensajes sueltos de la pestaña Mensajes) van a la tabla
+// mensajes_estados.
 //
 // Meta llama a esta función directamente (no hay sesión de ningún profesor
 // detrás), así que la autenticación es propia: en vez del JWT de Supabase,
@@ -39,16 +41,33 @@ async function firmaValida(cuerpoCrudo: string, cabecera: string | null, secreto
   return igualesSeguro(hex(firma), cabecera.slice('sha256='.length));
 }
 
-async function actualizarEstado(wamid: string, estado: string) {
+// Estado de un mensaje que no es de ningún recibo. La función de la base de
+// datos se encarga de que no retroceda.
+async function registrarMensaje(wamid: string, estado: string, errorDetalle?: unknown) {
+  await fetch(`${SUPABASE_URL}/rest/v1/rpc/registrar_estado_mensaje`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${SERVICE_KEY}`, apikey: SERVICE_KEY, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ p_wamid: wamid, p_estado: estado, p_error: errorDetalle ?? null })
+  });
+}
+
+// errorDetalle: solo se manda con "fallido" — el detalle que da Meta (código,
+// título, mensaje). En los recibos no se enseña en la app; en los mensajes
+// sueltos sale traducido en el historial.
+async function actualizarEstado(wamid: string, estado: string, errorDetalle?: unknown) {
   const r = await fetch(
     `${SUPABASE_URL}/rest/v1/recibos?whatsapp_message_id=eq.${encodeURIComponent(wamid)}&select=id,estado_whatsapp`,
     { headers: { Authorization: `Bearer ${SERVICE_KEY}`, apikey: SERVICE_KEY } }
   );
   const filas = await r.json();
-  if (!Array.isArray(filas) || !filas.length) return; // recibo no encontrado (mensaje de prueba, u otra época)
+  if (!Array.isArray(filas)) return;
+  if (!filas.length) return await registrarMensaje(wamid, estado, errorDetalle);
 
   const actual = filas[0].estado_whatsapp as string | null;
   if (actual && ORDEN[actual] >= ORDEN[estado]) return;
+
+  const cuerpo: Record<string, unknown> = { estado_whatsapp: estado };
+  if (errorDetalle !== undefined) cuerpo.whatsapp_error = errorDetalle;
 
   await fetch(`${SUPABASE_URL}/rest/v1/recibos?whatsapp_message_id=eq.${encodeURIComponent(wamid)}`, {
     method: 'PATCH',
@@ -56,7 +75,7 @@ async function actualizarEstado(wamid: string, estado: string) {
       Authorization: `Bearer ${SERVICE_KEY}`, apikey: SERVICE_KEY,
       'Content-Type': 'application/json', Prefer: 'return=minimal'
     },
-    body: JSON.stringify({ estado_whatsapp: estado })
+    body: JSON.stringify(cuerpo)
   });
 }
 
@@ -88,7 +107,7 @@ Deno.serve(async (req) => {
     for (const entry of payload.entry ?? []) {
       for (const cambio of entry.changes ?? []) {
         for (const st of cambio.value?.statuses ?? []) {
-          if (st.status === 'failed') await actualizarEstado(st.id, 'fallido');
+          if (st.status === 'failed') await actualizarEstado(st.id, 'fallido', st.errors ?? null);
           else if (st.status === 'read') await actualizarEstado(st.id, 'leido');
           else if (st.status === 'delivered') await actualizarEstado(st.id, 'entregado');
           // "sent" no se guarda aparte: ya se marca al enviar desde la propia app.
